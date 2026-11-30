@@ -49,6 +49,7 @@ import {
   listCodexModels, codexConfig, codexDefaultModel, codexDefaultEffort, chosenCodexModel, chosenEffort,
   codexModelMenuItems, codexModelMenuText, effortMenuItems, effortMenuText, effortName, isCodexModelError,
 } from './brain_menu.js';
+import { readAgyUsage, readCodexLimits, parseAgyQuotaError, quotaReportText } from './quota.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const botRoot = process.cwd();
@@ -374,7 +375,8 @@ function parseBrainCommand(text) {
     if (/^(切回默认|恢复默认|恢复默认模型|用默认模型)$/.test(c)) return { kind: 'reset' };
     if (/^(((切到|切换到|换成|改用)\s*(gpt|codex)|(用|换|调用|切|切换|开)\s*gpt)(\s*模式)?|gpt\s*模式)$/i.test(c)) return { kind: 'on' };
     if (/^(切回来|切回去|换回来|退出\s*gpt(\s*模式)?|(用|换|切|切到|切换|切换到|换成|改用)\s*agy|用默认大脑)$/i.test(c)) return { kind: 'off' };
-    if (/^(查(一下|下)?|看(一下|下)?)?\s*gpt\s*的?\s*(额度|用量|余量|配额)(还剩多少|还有多少|剩多少|怎么样|多少)?[？?。.!！]?$/i.test(t)) return { kind: 'quota' };
+    // 查额度：两个大脑一起报（「额度」「查看额度」「GPT 额度」「agy 用量」……）
+    if (/^(查(一下|下|看|询)?|看(一下|下)?)?\s*(我的?\s*)?((gpt|codex|agy|antigravity|大脑|两边|两个大脑)\s*的?\s*)?(额度|用量|余量|配额)(还剩多少|还有多少|剩多少|怎么样|多少|情况)?$/i.test(c)) return { kind: 'quota' };
     // 关键词后面还跟着要问的话（「用 gpt 帮我写段脚本」「切到gpt 写首诗」）：只这一条交给 GPT，默认的大脑不变
     if (/^(用|让|请|叫|调用|切换到|切换|切到|切|换成|换|改用|开)?\s*gpt\s*[，,:：]?\s*\S/i.test(t)) return { kind: 'once' };
   }
@@ -766,6 +768,19 @@ function runAgent(promptText, conversationId = null, freshPrompt = null, tagsFil
             err.agentFailure = 'model';
             err.chosenModel = model;
             err.tags = tags;
+            return reject(err);
+          }
+          // 额度用完了（RESOURCE_EXHAUSTED … Resets in 2h35m）：换新会话重试也一样被拒，记下几点恢复，直接告诉主人
+          const quotaHit = parseAgyQuotaError(`${stderr}\n${stdout}`);
+          if (quotaHit) {
+            recordAgentResult('routine', outcome);
+            try { saveRuntimeState('agy_quota', { hit_at: Date.now(), resets_at: quotaHit.resetsAt }); } catch {}
+            console.error(`[agy] 额度用完了${quotaHit.resetsAt ? `，大约 ${bjWhen(quotaHit.resetsAt / 1000)} 恢复` : ''}`);
+            const err = new Error('Agent processing failed: Antigravity 额度用完了');
+            err.agentFailure = 'agy_quota';
+            err.agyQuota = quotaHit;
+            err.tags = tags;
+            if (model) err.chosenModel = model;
             return reject(err);
           }
           // 会话本身接不上才值得换新会话重试；登录失效、超时，重试也一样失败，只会让用户多等
@@ -1343,6 +1358,24 @@ function withModelHint(text, err) {
 }
 // 这个号的 GPT 模型目录（用它自己的 GPT 登录拉，大约 1 秒）
 const codexCatalog = () => listCodexModels({ exe: CODEX_EXE, cwd: botRoot, env: { ...process.env, CODEX_HOME: CODEX_HOME_DIR } });
+// 「额度」：两个大脑一起实时查（用这个号自己的账号，都不花额度）；GPT 实时查不到时用上次用 GPT 记下的
+async function quotaCommandReply(st, config) {
+  const codexEnabled = Boolean(config.codex_brain);
+  const [agy, codex] = await Promise.all([
+    readAgyUsage({ cwd: botRoot, env: process.env }),
+    codexEnabled ? readCodexLimits({ exe: CODEX_EXE, cwd: botRoot, env: { ...process.env, CODEX_HOME: CODEX_HOME_DIR } }) : null,
+  ]);
+  console.log(`[额度] 直接查，不调用 AI：Antigravity ${agy.ok ? `查到 ${agy.rows.length} 项` : `没查到（${agy.why}）`}${codexEnabled ? `，GPT ${codex.ok ? '查到了' : `没查到（${codex.why}）`}` : ''}`);
+  let agyHit = null;
+  try { agyHit = loadRuntimeState('agy_quota'); } catch {}
+  const codexRecorded = codexEnabled && !codex.ok ? codexQuotaReport(st.mode).split('\n').slice(0, -1).join('\n') : '';
+  return quotaReportText({ agy, codex, codexEnabled, codexRecorded, agyHit, mode: codexEnabled && st.mode === 'codex' ? 'codex' : 'agy', when: bjWhen });
+}
+// Antigravity 额度用完时回给主人的话：大约几点恢复；开了 GPT 的号提示可以先切到 GPT
+function agyQuotaNotice(q, config) {
+  const when = q?.resetsAt ? bjWhen(q.resetsAt / 1000) : '';
+  return `默认大脑（Antigravity）的额度用完了${when ? `，大约${when} 恢复` : '，要过一阵才能恢复'}。${config?.codex_brain ? '急的话说「切到 GPT」先用 GPT；' : ''}发「额度」可以看还剩多少。`;
+}
 // 「切到 GPT」「切回来」「切回默认」「GPT 额度」「大脑」「模型」「GPT 模型」「推理」和菜单里回的序号：返回要回给主人的话。
 // 选了什么都记在这个机器人自己的 brain.json（各号各管各的，重启不丢）
 async function brainCommandReply(cmd, pick, config) {
@@ -1429,11 +1462,7 @@ async function brainCommandReply(cmd, pick, config) {
     const gptToo = gptChosen || gptEffort ? 'GPT 的模型和推理强度也恢复默认了。' : '';
     return `好，大脑和模型都恢复默认了：接下来用 Antigravity、账号设置里的模型${defaultName ? `（${defaultName}）` : ''}回答。${gptToo}`;
   }
-  if (cmd.kind === 'quota') {
-    if (!config.codex_brain) return noCodex;
-    console.log('[GPT 额度] 直接回记下的额度，不调用 GPT');
-    return codexQuotaReport(st.mode);
-  }
+  if (cmd.kind === 'quota') return quotaCommandReply(st, config);
   if (cmd.kind === 'brain_menu') {
     saveRuntimeState('brain', { menu: { kind: 'brain', at: now, items: brainMenuItems() } });
     const modelName = chosen ? chosen.name : defaultName ? `${defaultName}，账号默认` : '账号默认';
@@ -1849,7 +1878,9 @@ async function handleWechatTask(task) {
       // 登录失效、到时间上限被停掉时如实说明（监控已经通知主人）；其他错误使用友好转译器脱敏
       plainReply = raceResult.err.agentFailure === 'auth'
         ? agentLoginNotice(botName)
-        : raceResult.err.agentFailure === 'model'
+        : raceResult.err.agentFailure === 'agy_quota'
+          ? agyQuotaNotice(raceResult.err.agyQuota, config)
+          : raceResult.err.agentFailure === 'model'
           ? modelUnavailableNotice(raceResult.err.chosenModel?.name || '选的模型')
           : withModelHint(raceResult.err.agentFailure === 'timeout'
             ? timeoutNotice(userNickname)
@@ -1959,7 +1990,9 @@ async function handleWechatTask(task) {
 
           const errorNotice = execErr.agentFailure === 'auth'
             ? `🔔 【后台任务执行提醒】\n${userNickname}，${agentLoginNotice(botName)}`
-            : execErr.agentFailure === 'model'
+            : execErr.agentFailure === 'agy_quota'
+              ? `🔔 【后台任务执行提醒】\n${agyQuotaNotice(execErr.agyQuota, latestConfig)}`
+              : execErr.agentFailure === 'model'
               ? `🔔 【后台任务执行提醒】\n${modelUnavailableNotice(execErr.chosenModel?.name || '选的模型')}`
               : withModelHint(execErr.agentFailure === 'timeout'
                 ? `🔔 【后台任务执行提醒】\n${timeoutNotice(userNickname)}`
