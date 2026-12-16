@@ -276,9 +276,17 @@ SyslogIdentifier=clawbot-manager
 Environment=NODE_ENV=production LANG=en_US.UTF-8
 Environment=CLAWBOT_BOTS_DIR=$REPO/bots
 Environment=CLAWBOT_ALERT_CONFIG=$ALERT_CONF
+StateDirectory=clawbot
+StateDirectoryMode=0700
 Restart=always
 RestartSec=5
 TimeoutStopSec=15
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=$REPO/bots
+PrivateTmp=yes
+UMask=0077
 
 [Install]
 WantedBy=multi-user.target
