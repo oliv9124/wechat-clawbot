@@ -493,11 +493,12 @@ function spawnGeminiOnce({
           || `exit ${code ?? signal ?? '-'}`
         ).slice(0, 300);
 
+        const resetsAt = kind === 'quota' ? parseGeminiQuotaResetMs(combined) : null;
         if (kind === 'quota') {
           try {
             writeStateAt('gemini_quota', {
               hit_at: Date.now(),
-              resets_at: parseGeminiQuotaResetMs(combined),
+              resets_at: resetsAt,
               detail: summary.slice(0, 160),
             }, botRoot);
           } catch {}
@@ -506,6 +507,8 @@ function spawnGeminiOnce({
         console.error(`[gemini exec error]: kind=${kind} ${summary}`);
         const err = new Error(`Gemini processing failed (${kind}): ${summary}`);
         err.agentFailure = kind;
+        err.brain = 'gemini';
+        if (kind === 'quota') err.quota = { resetsAt };
         err.tags = tags;
         if (chosen || kind === 'model') {
           err.chosenModel = chosen || (modelId ? { id: modelId, name: modelId } : null);

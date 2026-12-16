@@ -479,11 +479,12 @@ export function runClaude(promptText, conversationId = null, freshPrompt = null,
           || `exit ${code ?? signal ?? '-'}`
         ).slice(0, 300);
 
+        const resetsAt = kind === 'quota' ? parseClaudeQuotaResetMs(combined) : null;
         if (kind === 'quota') {
           try {
             writeStateAt('claude_quota', {
               hit_at: Date.now(),
-              resets_at: parseClaudeQuotaResetMs(combined),
+              resets_at: resetsAt,
               detail: summary.slice(0, 160),
             }, botRoot);
           } catch {}
@@ -492,6 +493,8 @@ export function runClaude(promptText, conversationId = null, freshPrompt = null,
         console.error(`[claude exec error]: kind=${kind} ${summary}`);
         const err = new Error(`Claude processing failed (${kind}): ${summary}`);
         err.agentFailure = kind;
+        err.brain = 'claude';
+        if (kind === 'quota') err.quota = { resetsAt };
         err.tags = tags;
         if (chosen || kind === 'model') {
           err.chosenModel = chosen || (modelId ? { id: modelId, name: modelId } : null);

@@ -23,7 +23,7 @@ import {
   parseBrainCommand,
   bjWhen,
 } from '../routine/commands.js';
-import { conversationRotationReason, readStateAt, writeStateAt } from '../routine/delivery.js';
+import { conversationRotationReason, readStateAt, takeReplyTags, writeStateAt } from '../routine/delivery.js';
 import {
   FULL_REPLIES_ON_NEW_SESSION,
   getRecentChatContext,
@@ -67,6 +67,22 @@ export function listBrainAdapters(rawConfig = {}) {
 
 export function totalActiveBrains() {
   return ACTIVE_COUNTERS.reduce((sum, fn) => sum + fn(), 0);
+}
+
+export function resetAllBrainConversations(botRoot = process.cwd()) {
+  const stateNames = new Set(['routine']);
+  for (const adapter of Object.values(BRAIN_ADAPTERS)) {
+    if (adapter?.stateName) stateNames.add(adapter.stateName);
+  }
+  const cleared = [];
+  for (const stateName of stateNames) {
+    const patch = stateName === 'codex'
+      ? { conversation_id: null, conversation_tokens: 0, memory_hash: null }
+      : { conversation_id: null, conversation_tokens: 0 };
+    writeStateAt(stateName, patch, botRoot);
+    cleared.push(stateName);
+  }
+  return cleared;
 }
 
 export function blockedBrainMessage(brainId) {
@@ -160,6 +176,7 @@ export function selectTurnConversation({
     if (useSide) {
       const sameSideBrain = !sideConversation.brain || sideConversation.brain === brainId;
       currentConvId = sameSideBrain ? sideConversation.id : null;
+      if (!sameSideBrain) sideConversation.id = null;
       sideConversation.brain = brainId;
       sideConversation.running = true;
     }
@@ -257,16 +274,39 @@ export function executeBrainTurn({
   botRoot = process.cwd(),
   rawConfig = {},
 }) {
-  const codexQuotaFallback = async (win) => {
+  const fallbackId = defaultBrainId(rawConfig);
+  const fallbackAdapter = fallbackId !== 'codex' && isBrainAllowed(fallbackId, rawConfig)
+    ? getBrainAdapter(fallbackId)
+    : null;
+
+  const rejectCodexQuota = (win, sourceErr = null) => {
+    const q = readStateAt('codex_quota', botRoot);
+    const w = win || [q.secondary, q.primary].find((x) => x && quotaPct(x) >= 100 && Number(x.resets_at) * 1000 > Date.now()) || null;
+    const resetsAt = w && Number(w.resets_at) > 0
+      ? Number(w.resets_at) * 1000
+      : (sourceErr?.quota?.resetsAt ?? null);
+    const err = sourceErr || new Error('Codex processing failed: GPT 额度用完了');
+    err.agentFailure = 'quota';
+    err.brain = 'codex';
+    err.quota = { resetsAt };
+    if (!err.tags && replyTagsFile) {
+      err.tags = takeReplyTags(replyTagsFile);
+    }
+    return Promise.reject(err);
+  };
+
+  const codexQuotaFallback = async (win, sourceErr = null) => {
+    if (!fallbackAdapter) {
+      return rejectCodexQuota(win, sourceErr);
+    }
     const q = readStateAt('codex_quota', botRoot);
     const w = win || [q.secondary, q.primary].find((x) => x && quotaPct(x) >= 100 && Number(x.resets_at) * 1000 > Date.now()) || null;
     const when = w ? bjWhen(w.resets_at) : '';
-    const fallbackAdapter = getBrainAdapter(defaultBrainId(rawConfig)) || agyAdapter;
     const switched = readStateAt('brain', botRoot).mode === 'codex';
     if (switched) writeStateAt('brain', { mode: fallbackAdapter.id, changed_at: Date.now(), quota_off_at: Date.now() }, botRoot);
     console.log(`[GPT 额度用完] 这条改用 ${fallbackAdapter.label}${switched ? '，GPT 模式也切回去了' : ''}`);
-    const agyState = useMainConversation ? readStateAt(fallbackAdapter.stateName, botRoot) : {};
-    let agyConv = useMainConversation ? agyState.conversation_id || null : null;
+    const agyState = useMainConversation && !fallbackAdapter.stateless ? readStateAt(fallbackAdapter.stateName, botRoot) : {};
+    let agyConv = useMainConversation && !fallbackAdapter.stateless ? agyState.conversation_id || null : null;
     if (agyConv && conversationRotationReason(agyState, agyConv)) agyConv = null;
     const note = '\n[系统备注：主人这条本来要交给 GPT，但 GPT 的额度用完了，这条由你直接回答；不要去找别的模型或 GPT 代答，也不用提额度的事（系统会在回复末尾说明）。]';
     const res = await fallbackAdapter.runTurn({
@@ -308,7 +348,7 @@ export function executeBrainTurn({
     tagsFile: replyTagsFile,
     botRoot,
   })
-    .catch((err) => (err.agentFailure === 'quota' ? codexQuotaFallback(null) : Promise.reject(err)))
+    .catch((err) => (err.agentFailure === 'quota' ? codexQuotaFallback(null, err) : Promise.reject(err)))
     .finally(() => {
       try { writeStateAt('brain', { last_used_at: Date.now() }, botRoot); } catch {}
     });

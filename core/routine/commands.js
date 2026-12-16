@@ -104,7 +104,15 @@ export function allowedBrains(rawConfig = {}) {
     if (normalized.length > 0) return normalized;
   }
   const def = defaultBrainId(rawConfig);
-  return rawConfig?.codex_brain ? [...new Set([def, 'codex'])] : [def];
+  const out = [def];
+  for (const [flag, id] of [
+    ['codex_brain', 'codex'],
+    ['claude_brain', 'claude'],
+    ['gemini_brain', 'gemini'],
+  ]) {
+    if (rawConfig?.[flag] && !out.includes(id)) out.push(id);
+  }
+  return out;
 }
 
 export function isBrainAllowed(brainId, rawConfig = {}) {
@@ -233,6 +241,47 @@ export function agyQuotaNotice(q, rawConfig = {}) {
   return `默认大脑（Antigravity）的额度用完了${when ? `，大约${when} 恢复` : '，要过一阵才能恢复'}。${alt}发「额度」可以看还剩多少。`;
 }
 
+function inferQuotaBrainId(err) {
+  const explicit = typeof err?.brain === 'string' ? err.brain.trim().toLowerCase() : '';
+  if (explicit) return explicit;
+  const msg = String(err?.message || '');
+  if (/claude/i.test(msg)) return 'claude';
+  if (/gemini/i.test(msg)) return 'gemini';
+  if (/codex|gpt/i.test(msg)) return 'codex';
+  if (/antigravity|\bagy\b/i.test(msg)) return 'agy';
+  return '';
+}
+
+function switchHintForBrain(altId, defBrain) {
+  if (!altId) return '';
+  if (altId === defBrain) {
+    return `急的话说「切回默认大脑」先用 ${BRAIN_LABELS[altId] || altId}；`;
+  }
+  if (altId === 'codex') return '急的话说「切到 GPT」先用 GPT；';
+  if (altId === 'claude') return '急的话说「切到 claude」先用 Claude；';
+  if (altId === 'gemini') return '急的话说「切到 gemini」先用 Gemini；';
+  if (altId === 'agy') return '急的话说「切到 agy」先用 Antigravity；';
+  return '';
+}
+
+export function brainQuotaNotice(brainId, q = null, rawConfig = {}) {
+  const id = String(brainId || '').trim().toLowerCase();
+  const defBrain = defaultBrainId(rawConfig);
+  if (id === 'agy' && defBrain === 'agy') {
+    return agyQuotaNotice(q, rawConfig);
+  }
+  const label = BRAIN_LABELS[id] || id || '当前';
+  const isDefault = Boolean(id) && defBrain === id;
+  const subject = isDefault ? `默认大脑（${label}）` : `${label} 大脑`;
+  const rawResets = Number(q?.resetsAt ?? q?.resets_at) || 0;
+  const resetsSec = rawResets > 1e11 ? rawResets / 1000 : rawResets;
+  const when = resetsSec > 0 ? bjWhen(resetsSec) : '';
+  const candidates = [defBrain, 'agy', 'codex', 'claude', 'gemini'];
+  const altId = candidates.find((cand) => cand && cand !== id && isBrainAllowed(cand, rawConfig)) || '';
+  const alt = switchHintForBrain(altId, defBrain);
+  return `${subject}触发了限流或额度已用完${when ? `，大约${when} 恢复` : '，要过一阵才能恢复'}。${alt}发「额度」可以看当前状态。`;
+}
+
 export function formatTurnErrorReply(err, {
   botName = '小助理',
   userNickname = '主人',
@@ -243,6 +292,7 @@ export function formatTurnErrorReply(err, {
   if (!isBackground) {
     if (err?.agentFailure === 'auth') return agentLoginNotice(botName);
     if (err?.agentFailure === 'agy_quota') return agyQuotaNotice(err.agyQuota, rawConfig);
+    if (err?.agentFailure === 'quota') return brainQuotaNotice(inferQuotaBrainId(err), err.quota, rawConfig);
     if (err?.agentFailure === 'model') return modelUnavailableNotice(err.chosenModel?.name || '选的模型');
     return withModelHint(
       err?.agentFailure === 'timeout' ? timeoutNotice(userNickname, timeoutMs) : formatFriendlyError(err, botName, userNickname),
@@ -252,6 +302,7 @@ export function formatTurnErrorReply(err, {
   const prefix = '🔔 【后台任务执行提醒】\n';
   if (err?.agentFailure === 'auth') return `${prefix}${userNickname}，${agentLoginNotice(botName)}`;
   if (err?.agentFailure === 'agy_quota') return `${prefix}${agyQuotaNotice(err.agyQuota, rawConfig)}`;
+  if (err?.agentFailure === 'quota') return `${prefix}${brainQuotaNotice(inferQuotaBrainId(err), err.quota, rawConfig)}`;
   if (err?.agentFailure === 'model') return `${prefix}${modelUnavailableNotice(err.chosenModel?.name || '选的模型')}`;
   return withModelHint(
     err?.agentFailure === 'timeout'

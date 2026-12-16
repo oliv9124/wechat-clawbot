@@ -167,7 +167,7 @@ clawbot bot brains family-bot --set claude,gemini --default claude
 
 ## 统一共享凭证管理（`clawbot auth`）
 
-多机器人共用一个订阅账号时，如果把凭证文件复制多份到各实例家目录，OAuth 刷新会导致旧副本失效，退出登录时也容易漏删副本。本项目把每个 CLI 的物理凭证收敛为 `/var/lib/clawbot/auth/<brain>/` 下的唯一文件（宿主机沙箱模式下权限为 `2770 root:clawbot-auth`、文件 `0660`；Docker 下挂载 `./shared-auth:/var/lib/clawbot/auth`），各实例家目录全部通过软链接指向该文件。
+多机器人共用一个订阅账号时，如果把凭证文件复制多份到各实例家目录，OAuth 刷新会导致旧副本失效，退出登录时也容易漏删副本。本项目把每个 CLI 的物理凭证收敛为 `/var/lib/clawbot/auth/<brain>/` 下的唯一文件（宿主机沙箱模式下 OAuth token 目录权限为 `2770 root:clawbot-auth`、文件 `0660` 以支持自动刷新，静态配置文件落盘在 `ro/` 子目录 `0750 root:clawbot-auth`、文件 `0640` 对普通沙箱只读；Docker 下挂载 `./shared-auth:/var/lib/clawbot/auth`），各实例家目录全部通过软链接指向对应文件。
 
 ```bash
 # 查看所有家目录与共享库的凭证状态（shared-link / copied-file / broken-link / absent）

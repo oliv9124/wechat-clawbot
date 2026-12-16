@@ -375,6 +375,8 @@ test('install_sandbox.sh plan configures clawbot-auth, SHARED_AUTH, Supplementar
     assert.match(planOut, /\[family-bot\] 角色 role=user/);
     assert.match(planOut, /clawbot-auth/);
     assert.match(planOut, new RegExp(escapedSharedAuth));
+    assert.match(planOut, /\{agy,codex,claude,gemini\}/);
+    assert.match(planOut, /ro\/ 0750\/0640/);
     assert.match(planOut, /SupplementaryGroups=clawbot-auth/);
     assert.match(planOut, new RegExp(`ReadWritePaths=.*${escapedSharedAuth}`));
     assert.match(planOut, /clawbot-\{routine,forwarder,scheduler\}@admin-bot\.service\.d\/10-root\.conf/);
@@ -458,8 +460,8 @@ test('auth sync consolidates credentials into one shared physical file with syml
 
     const canonicalAgy = path.join(fx.sharedAuthDir, 'agy', 'antigravity-oauth-token');
     const canonicalCodex = path.join(fx.sharedAuthDir, 'codex', 'auth.json');
-    const canonicalSettings = path.join(fx.sharedAuthDir, 'agy', 'settings.json');
-    const canonicalToml = path.join(fx.sharedAuthDir, 'codex', 'config.toml');
+    const canonicalSettings = path.join(fx.sharedAuthDir, 'agy', 'ro', 'settings.json');
+    const canonicalToml = path.join(fx.sharedAuthDir, 'codex', 'ro', 'config.toml');
 
     assert.deepEqual(findRegularFilesNamed(sandbox.tmpDir, 'antigravity-oauth-token'), [canonicalAgy]);
     assert.deepEqual(findRegularFilesNamed(sandbox.tmpDir, 'auth.json'), [canonicalCodex]);
@@ -468,11 +470,23 @@ test('auth sync consolidates credentials into one shared physical file with syml
 
     const expectedSharedFileMode = IS_ROOT ? '0660' : '0600';
     const expectedSharedDirMode = IS_ROOT ? '2770' : '0700';
+    const expectedRoFileMode = IS_ROOT ? '0640' : '0600';
+    const expectedRoDirMode = IS_ROOT ? '0750' : '0700';
     assert.equal((fs.lstatSync(canonicalAgy).mode & 0o7777).toString(8).padStart(4, '0'), expectedSharedFileMode);
     assert.equal((fs.lstatSync(canonicalCodex).mode & 0o7777).toString(8).padStart(4, '0'), expectedSharedFileMode);
+    assert.equal((fs.lstatSync(canonicalSettings).mode & 0o7777).toString(8).padStart(4, '0'), expectedRoFileMode);
+    assert.equal((fs.lstatSync(canonicalToml).mode & 0o7777).toString(8).padStart(4, '0'), expectedRoFileMode);
     assert.equal(
       (fs.lstatSync(path.join(fx.sharedAuthDir, 'agy')).mode & 0o7777).toString(8).padStart(4, '0'),
       expectedSharedDirMode,
+    );
+    assert.equal(
+      (fs.lstatSync(path.join(fx.sharedAuthDir, 'agy', 'ro')).mode & 0o7777).toString(8).padStart(4, '0'),
+      expectedRoDirMode,
+    );
+    assert.equal(
+      (fs.lstatSync(path.join(fx.sharedAuthDir, 'codex', 'ro')).mode & 0o7777).toString(8).padStart(4, '0'),
+      expectedRoDirMode,
     );
 
     const allHomeDirs = [
@@ -613,6 +627,133 @@ test('auth sync consolidates credentials into one shared physical file with syml
     assert.doesNotMatch(postLogoutListText, /agy=PRESENT/);
     assert.match(postLogoutListText, /agy=NONE/);
     assert.match(postLogoutListText, /codex=PRESENT/);
+  } finally {
+    await sandbox.cleanup();
+  }
+});
+
+test('auth sync and install_sandbox.sh idempotently migrate legacy outer companion config symlinks into ro/ 0750/0640 and initialize all four brain directories', async () => {
+  const sandbox = createSandboxEnv();
+  try {
+    const fx = createFixtureLayout(sandbox);
+    addBot({ name: 'admin-bot', ...fx.paths });
+    addBot({ name: 'family-bot', ...fx.paths });
+    addBot({ name: 'second-bot', ...fx.paths });
+
+    const legacyAgyDir = path.join(fx.sharedAuthDir, 'agy');
+    fs.mkdirSync(legacyAgyDir, { recursive: true });
+    const legacyToken = path.join(legacyAgyDir, 'antigravity-oauth-token');
+    const legacyOuterSettings = path.join(legacyAgyDir, 'settings.json');
+    fs.writeFileSync(legacyToken, '{"oauth":"tok-v1"}\n', { mode: 0o660 });
+    fs.writeFileSync(legacyOuterSettings, '{"theme":"legacy-outer"}\n', { mode: 0o660 });
+
+    for (const homeDir of [
+      fx.rootHome,
+      path.join(fx.homeBaseDir, 'family-bot'),
+      path.join(fx.homeBaseDir, 'second-bot'),
+    ]) {
+      const slotDir = path.join(homeDir, '.gemini', 'antigravity-cli');
+      fs.mkdirSync(slotDir, { recursive: true });
+      fs.symlinkSync(legacyToken, path.join(slotDir, 'antigravity-oauth-token'));
+      fs.symlinkSync(legacyOuterSettings, path.join(slotDir, 'settings.json'));
+    }
+
+    const preMigrationDoctor = runDoctor({ ...fx.paths, envPath: fx.cliEnv().PATH });
+    assert.equal(preMigrationDoctor.checks.find((c) => c.id === 'shared-auth-drift')?.status, 'warn');
+
+    syncAuth({ brain: 'agy', bot: 'family-bot', ...fx.paths });
+
+    const migratedRoSettings = path.join(fx.sharedAuthDir, 'agy', 'ro', 'settings.json');
+    assert.equal(fs.existsSync(migratedRoSettings), true);
+    assert.equal(fs.existsSync(legacyOuterSettings), false);
+    assert.equal(fs.readFileSync(migratedRoSettings, 'utf8'), '{"theme":"legacy-outer"}\n');
+
+    for (const homeDir of [
+      fx.rootHome,
+      path.join(fx.homeBaseDir, 'family-bot'),
+      path.join(fx.homeBaseDir, 'second-bot'),
+    ]) {
+      const settingsLink = path.join(homeDir, '.gemini', 'antigravity-cli', 'settings.json');
+      assert.equal(fs.lstatSync(settingsLink).isSymbolicLink(), true);
+      assert.equal(fs.realpathSync(settingsLink), fs.realpathSync(migratedRoSettings));
+    }
+
+    syncAuth({ brain: 'agy', all: true, ...fx.paths });
+    const postMigrationDoctor = runDoctor({ ...fx.paths, envPath: fx.cliEnv().PATH });
+    assert.equal(postMigrationDoctor.checks.find((c) => c.id === 'shared-auth-drift')?.status, 'ok');
+
+    if (IS_ROOT) {
+      const shShared = path.join(sandbox.tmpDir, 'sh-shared-auth');
+      const shRootHome = path.join(sandbox.tmpDir, 'sh-root-home');
+      const shHomeBase = path.join(sandbox.tmpDir, 'sh-homebase');
+      fs.mkdirSync(path.join(shShared, 'agy'), { recursive: true });
+      fs.mkdirSync(path.join(shRootHome, '.gemini', 'antigravity-cli'), { recursive: true });
+      fs.mkdirSync(path.join(shRootHome, '.codex'), { recursive: true });
+      fs.mkdirSync(path.join(shHomeBase, 'family-bot', '.gemini', 'antigravity-cli'), { recursive: true });
+
+      const shLegacyTok = path.join(shShared, 'agy', 'antigravity-oauth-token');
+      const shLegacyCfg = path.join(shShared, 'agy', 'settings.json');
+      fs.writeFileSync(shLegacyTok, '{"oauth":"sh-1"}\n', { mode: 0o660 });
+      fs.writeFileSync(shLegacyCfg, '{"theme":"sh-legacy"}\n', { mode: 0o660 });
+      fs.symlinkSync(shLegacyTok, path.join(shRootHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'));
+      fs.symlinkSync(shLegacyCfg, path.join(shRootHome, '.gemini', 'antigravity-cli', 'settings.json'));
+      fs.symlinkSync(shLegacyCfg, path.join(shHomeBase, 'family-bot', '.gemini', 'antigravity-cli', 'settings.json'));
+      fs.writeFileSync(path.join(shRootHome, '.codex', 'auth.json'), '{"k":"c-1"}\n', { mode: 0o600 });
+      fs.writeFileSync(path.join(shRootHome, '.codex', 'config.toml'), 'model = "gpt-5"\n', { mode: 0o600 });
+
+      execFileSync(
+        'bash',
+        [
+          '-c',
+          `eval "$(sed '/^case "\\$MODE" in/,$d' "$1")"
+consolidate_all_brains_auth
+link_all_brains_to_home root "$HOMEBASE/family-bot"`,
+          'bash',
+          INSTALL_SANDBOX_SH,
+        ],
+        {
+          env: fx.cliEnv({
+            REPO: fx.repoDir,
+            SELF_REPO_OVERRIDE: fx.repoDir,
+            AGY_FROM: shRootHome,
+            HOMEBASE: shHomeBase,
+            SHARED_AUTH: shShared,
+            AUTH_GROUP: 'root',
+            ALERT_CONF: fx.alertConfigPath,
+            SYSTEMD_DIR: fx.systemdDir,
+          }),
+          stdio: 'pipe',
+        },
+      );
+
+      for (const brainId of ['agy', 'codex', 'claude', 'gemini']) {
+        assert.equal(
+          (fs.lstatSync(path.join(shShared, brainId)).mode & 0o7777).toString(8).padStart(4, '0'),
+          '2770',
+        );
+        assert.equal(
+          (fs.lstatSync(path.join(shShared, brainId, 'ro')).mode & 0o7777).toString(8).padStart(4, '0'),
+          '0750',
+        );
+      }
+      assert.equal(fs.existsSync(shLegacyCfg), false);
+      assert.equal(
+        (fs.lstatSync(path.join(shShared, 'agy', 'ro', 'settings.json')).mode & 0o7777).toString(8).padStart(4, '0'),
+        '0640',
+      );
+      assert.equal(
+        (fs.lstatSync(path.join(shShared, 'codex', 'ro', 'config.toml')).mode & 0o7777).toString(8).padStart(4, '0'),
+        '0640',
+      );
+      assert.equal(
+        fs.realpathSync(path.join(shHomeBase, 'family-bot', '.gemini', 'antigravity-cli', 'settings.json')),
+        fs.realpathSync(path.join(shShared, 'agy', 'ro', 'settings.json')),
+      );
+      assert.equal(
+        fs.realpathSync(path.join(shHomeBase, 'family-bot', '.codex', 'config.toml')),
+        fs.realpathSync(path.join(shShared, 'codex', 'ro', 'config.toml')),
+      );
+    }
   } finally {
     await sandbox.cleanup();
   }

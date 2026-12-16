@@ -2,7 +2,7 @@
 # 沙箱运行（推荐，prepare/switch 需要 root）：
 #   - role=user 机器人：每个机器人一个低权限系统账号 clawbot-<bot>，加入共享凭证组 clawbot-auth，由 systemd 沙箱托管（1G slice、InaccessiblePaths 隐藏管理员目录、config.json 0640 root:clawbot-<bot>）。
 #   - role=admin 机器人：安装 10-root.conf（由 deploy/sandbox/root-override.conf 渲染），运行在 root 下，代码目录只读、bots 目录可写，不受 1G slice 限制；与 user 机器人并存时启用 clawbot-manager.service（CLAWBOT_MEMORY_MODE=managed）。
-#   - CLI 凭证零副本共享：agy / codex 凭证只存一份在 SHARED_AUTH（默认 /var/lib/clawbot/auth/<brain>/，0660 root:clawbot-auth），/root 与各沙箱家目录全部使用软链接指向同一物理文件。
+#   - CLI 凭证零副本共享：agy / codex / claude / gemini 的 OAuth token 存放在 SHARED_AUTH/<brain>/（2770 root:clawbot-auth，文件 0660），静态配置存放在 SHARED_AUTH/<brain>/ro/（0750 root:clawbot-auth，文件 0640），/root 与各沙箱家目录全部使用软链接指向同一物理文件。
 #
 # 用法（在程序目录里）：
 #   bash deploy/sandbox/install_sandbox.sh plan [机器人...]      只检查、列出每一步要做什么，什么都不改（默认）
@@ -14,7 +14,7 @@
 #
 # 本机设置写在 /etc/clawbot/sandbox.conf（可选，shell 变量格式），比如：
 #   ADMIN_BOTS="admin-bot"                               # 显式指定管理员实例（也会自动识别 config.json role=admin 与 alert.json owner_bot）
-#   SHARED_AUTH=/var/lib/clawbot/auth                    # CLI 唯一共享凭证目录（agy / codex）
+#   SHARED_AUTH=/var/lib/clawbot/auth                    # CLI 唯一共享凭证目录（agy / codex / claude / gemini）
 #   AUTH_GROUP=clawbot-auth                              # 共享凭证系统组（各沙箱账号通过 SupplementaryGroups 访问）
 #   HIDE="-/var/lib/docker -/www -/srv/other-project"    # 这台服务器上别的项目：沙箱里完全看不到（- 开头表示不存在就跳过）
 #   MEM=1G  CPU=100%  TASKS=300                          # 每个 user 机器人（3 个服务加它调用的智能体、脚本）合计的上限
@@ -422,38 +422,121 @@ do_cache() {
 do_shared_auth() {
   getent group "$AUTH_GROUP" >/dev/null || groupadd --system "$AUTH_GROUP" || return 1
   install -d -m 755 "$(dirname "$SHARED_AUTH")"
-  install -d -o root -g "$AUTH_GROUP" -m 2770 "$SHARED_AUTH" "$SHARED_AUTH/agy" "$SHARED_AUTH/codex" || return 1
-  chmod 2770 "$SHARED_AUTH" "$SHARED_AUTH/agy" "$SHARED_AUTH/codex"
+  install -d -o root -g "$AUTH_GROUP" -m 2770 "$SHARED_AUTH" || return 1
+  chmod 2770 "$SHARED_AUTH"
+  local b
+  for b in agy codex claude gemini; do
+    install -d -o root -g "$AUTH_GROUP" -m 2770 "$SHARED_AUTH/$b" || return 1
+    chmod 2770 "$SHARED_AUTH/$b"
+    install -d -o root -g "$AUTH_GROUP" -m 0750 "$SHARED_AUTH/$b/ro" || return 1
+    chmod 00750 "$SHARED_AUTH/$b/ro"
+  done
 }
-consolidate_agy_auth() {
-  do_shared_auth || return 1
-  if [ ! -f "$AGY_CFG/antigravity-oauth-token" ] && [ ! -f "$SHARED_AUTH/agy/antigravity-oauth-token" ]; then
-    echo "    ✗ $AGY_FROM 与 $SHARED_AUTH/agy 都还没有 agy 登录凭证：先运行一次 agy 完成登录"
-    return 1
-  fi
-  install -d -m 700 "$AGY_FROM/.gemini" "$AGY_CFG"
-  local f dst tmp src_real dst_real
-  for f in settings.json antigravity-oauth-token; do
-    dst="$SHARED_AUTH/agy/$f"
-    if [ -f "$AGY_CFG/$f" ] && [ ! -L "$AGY_CFG/$f" ]; then
-      tmp="$SHARED_AUTH/agy/.$f.tmp.$$"
-      install -o root -g "$AUTH_GROUP" -m 0660 "$AGY_CFG/$f" "$tmp" || return 1
-      mv -f "$tmp" "$dst" || return 1
-    elif [ -L "$AGY_CFG/$f" ] && [ -f "$AGY_CFG/$f" ]; then
-      src_real=$(readlink -f "$AGY_CFG/$f" 2>/dev/null || true)
-      dst_real=$(readlink -f "$dst" 2>/dev/null || echo "$dst")
-      if [ -n "$src_real" ] && [ "$src_real" != "$dst_real" ]; then
-        tmp="$SHARED_AUTH/agy/.$f.tmp.$$"
-        install -o root -g "$AUTH_GROUP" -m 0660 "$src_real" "$tmp" || return 1
-        mv -f "$tmp" "$dst" || return 1
-      fi
+consolidate_one_brain_auth() {
+  local brain=$1 required=$2 rel_dir=$3 primary=$4
+  shift 4
+  local src_dir="$AGY_FROM/$rel_dir"
+  local prim_dst="$SHARED_AUTH/$brain/$primary"
+  if [ ! -f "$src_dir/$primary" ] && [ ! -f "$prim_dst" ]; then
+    if [ "$required" = 1 ]; then
+      echo "    ✗ $AGY_FROM 与 $SHARED_AUTH/$brain 都还没有 $brain 登录凭证：先运行一次 $brain 完成登录"
+      return 1
     fi
-    if [ -f "$dst" ] && [ ! -L "$dst" ]; then
-      chown root:"$AUTH_GROUP" "$dst" && chmod 0660 "$dst"
-      ln -sfn "$dst" "$AGY_CFG/$f"
+    return 0
+  fi
+  case "$rel_dir" in
+    */*) install -d -m 700 "$AGY_FROM/${rel_dir%%/*}" ;;
+  esac
+  install -d -m 700 "$src_dir"
+  local tmp src_real dst_real comp comp_dst comp_legacy h
+  if [ -f "$src_dir/$primary" ] && [ ! -L "$src_dir/$primary" ]; then
+    tmp="$SHARED_AUTH/$brain/.$primary.tmp.$$"
+    install -o root -g "$AUTH_GROUP" -m 0660 "$src_dir/$primary" "$tmp" || return 1
+    mv -f "$tmp" "$prim_dst" || return 1
+  elif [ -L "$src_dir/$primary" ] && [ -f "$src_dir/$primary" ]; then
+    src_real=$(readlink -f "$src_dir/$primary" 2>/dev/null || true)
+    dst_real=$(readlink -f "$prim_dst" 2>/dev/null || echo "$prim_dst")
+    if [ -n "$src_real" ] && [ "$src_real" != "$dst_real" ]; then
+      tmp="$SHARED_AUTH/$brain/.$primary.tmp.$$"
+      install -o root -g "$AUTH_GROUP" -m 0660 "$src_real" "$tmp" || return 1
+      mv -f "$tmp" "$prim_dst" || return 1
+    fi
+  fi
+  if [ -f "$prim_dst" ] && [ ! -L "$prim_dst" ]; then
+    chown root:"$AUTH_GROUP" "$prim_dst" && chmod 0660 "$prim_dst"
+    ln -sfn "$prim_dst" "$src_dir/$primary"
+  fi
+  for comp in "$@"; do
+    comp_dst="$SHARED_AUTH/$brain/ro/$comp"
+    comp_legacy="$SHARED_AUTH/$brain/$comp"
+    if [ -f "$src_dir/$comp" ] && [ ! -L "$src_dir/$comp" ]; then
+      tmp="$SHARED_AUTH/$brain/ro/.$comp.tmp.$$"
+      install -o root -g "$AUTH_GROUP" -m 0640 "$src_dir/$comp" "$tmp" || return 1
+      mv -f "$tmp" "$comp_dst" || return 1
+    elif [ -L "$src_dir/$comp" ] && [ -f "$src_dir/$comp" ]; then
+      src_real=$(readlink -f "$src_dir/$comp" 2>/dev/null || true)
+      dst_real=$(readlink -f "$comp_dst" 2>/dev/null || echo "$comp_dst")
+      if [ -n "$src_real" ] && [ "$src_real" != "$dst_real" ]; then
+        tmp="$SHARED_AUTH/$brain/ro/.$comp.tmp.$$"
+        install -o root -g "$AUTH_GROUP" -m 0640 "$src_real" "$tmp" || return 1
+        mv -f "$tmp" "$comp_dst" || return 1
+      fi
+    elif [ ! -f "$comp_dst" ] && [ -f "$comp_legacy" ] && [ ! -L "$comp_legacy" ]; then
+      tmp="$SHARED_AUTH/$brain/ro/.$comp.tmp.$$"
+      install -o root -g "$AUTH_GROUP" -m 0640 "$comp_legacy" "$tmp" || return 1
+      mv -f "$tmp" "$comp_dst" || return 1
+    fi
+    if [ -f "$comp_dst" ] && [ ! -L "$comp_dst" ]; then
+      chown root:"$AUTH_GROUP" "$comp_dst" && chmod 0640 "$comp_dst"
+      ln -sfn "$comp_dst" "$src_dir/$comp"
+      for h in "$HOMEBASE"/*; do
+        [ -d "$h" ] || continue
+        if [ -L "$h/$rel_dir/$comp" ]; then
+          src_real=$(readlink "$h/$rel_dir/$comp" 2>/dev/null || true)
+          if [ "$src_real" = "$comp_legacy" ] || [ "$(readlink -f "$h/$rel_dir/$comp" 2>/dev/null || true)" = "$(readlink -f "$comp_legacy" 2>/dev/null || echo "$comp_legacy")" ]; then
+            ln -sfn "$comp_dst" "$h/$rel_dir/$comp"
+          fi
+        fi
+      done
+      rm -f "$comp_legacy"
     fi
   done
   return 0
+}
+consolidate_all_brains_auth() {
+  do_shared_auth || return 1
+  consolidate_one_brain_auth agy 1 ".gemini/antigravity-cli" "antigravity-oauth-token" "settings.json" || return 1
+  consolidate_one_brain_auth codex 0 ".codex" "auth.json" "config.toml" || return 1
+  consolidate_one_brain_auth claude 0 ".claude" ".credentials.json" "settings.json" "settings.local.json" || return 1
+  consolidate_one_brain_auth gemini 0 ".gemini" "oauth_creds.json" "settings.json" || return 1
+}
+consolidate_agy_auth() {
+  consolidate_all_brains_auth
+}
+link_one_brain_to_home() {
+  local U=$1 H=$2 brain=$3 rel_dir=$4 primary=$5
+  shift 5
+  [ -f "$SHARED_AUTH/$brain/$primary" ] || return 0
+  case "$rel_dir" in
+    */*) install -d -o "$U" -g "$U" -m 700 "$H/${rel_dir%%/*}" ;;
+  esac
+  install -d -o "$U" -g "$U" -m 700 "$H/$rel_dir"
+  ln -sfn "$SHARED_AUTH/$brain/$primary" "$H/$rel_dir/$primary"
+  chown -h "$U:$U" "$H/$rel_dir/$primary"
+  local comp
+  for comp in "$@"; do
+    if [ -f "$SHARED_AUTH/$brain/ro/$comp" ]; then
+      ln -sfn "$SHARED_AUTH/$brain/ro/$comp" "$H/$rel_dir/$comp"
+      chown -h "$U:$U" "$H/$rel_dir/$comp"
+    fi
+  done
+}
+link_all_brains_to_home() {
+  local U=$1 H=$2
+  link_one_brain_to_home "$U" "$H" agy ".gemini/antigravity-cli" "antigravity-oauth-token" "settings.json"
+  link_one_brain_to_home "$U" "$H" codex ".codex" "auth.json" "config.toml"
+  link_one_brain_to_home "$U" "$H" claude ".claude" ".credentials.json" "settings.json" "settings.local.json"
+  link_one_brain_to_home "$U" "$H" gemini ".gemini" "oauth_creds.json" "settings.json"
 }
 do_ensure_owner_bot() {
   local admin_bot=$1
@@ -517,7 +600,7 @@ plan_prepare() {
     step "程序搬到 $TARGET，旧路径留软链接（还没切的机器人照常跑）" "mv $SELF_REPO $TARGET && ln -s $TARGET $SELF_REPO" do_move
   fi
   step "程序目录归 root、所有人只读；按角色锁定机器人目录与 config.json 权限" "" do_lock_repo
-  step "创建共享凭证目录 $SHARED_AUTH（系统组 $AUTH_GROUP，权限 2770）" "$SHARED_AUTH/{agy,codex}" do_shared_auth
+  step "创建共享凭证目录 $SHARED_AUTH（系统组 $AUTH_GROUP，token 2770/0660，静态配置 ro/ 0750/0640）" "$SHARED_AUTH/{agy,codex,claude,gemini}" do_shared_auth
   step "共享缓存：浏览器和语音模型复制到 $CACHE，只读" "从 $AGY_FROM/.cache 复制，已有的不重复复制" do_cache
   step "写 3 个服务模板到 $SYSTEMD_DIR/（别的方式装的不覆盖）" "clawbot-{routine,forwarder,scheduler}@.service" do_units
   if [ -n "$FIRST_ADMIN_BOT" ] && [ -z "$(owner_bot)" ]; then
@@ -539,18 +622,12 @@ do_account() {
 do_agy() {
   local U=$1 H=$2 bin; bin=$(agy_bin)
   [ -n "$bin" ] || { echo "    ✗ 在 $AGY_FROM 下面没找到 agy 程序"; return 1; }
-  consolidate_agy_auth || return 1
+  consolidate_all_brains_auth || return 1
   install -d -o "$U" -g "$U" -m 700 "$H/.local" "$H/.local/bin" "$H/.gemini" "$H/.gemini/antigravity-cli"
   install -o "$U" -g "$U" -m 755 "$bin" "$H/.local/bin/agy-real"
   printf '#!/bin/bash\nexec "$HOME/.local/bin/agy-real" "$@"\n' > "$H/.local/bin/agy"
   chown "$U:$U" "$H/.local/bin/agy" && chmod 755 "$H/.local/bin/agy"
-  local f
-  for f in settings.json antigravity-oauth-token; do
-    if [ -f "$SHARED_AUTH/agy/$f" ]; then
-      ln -sfn "$SHARED_AUTH/agy/$f" "$H/.gemini/antigravity-cli/$f"
-      chown -h "$U:$U" "$H/.gemini/antigravity-cli/$f"
-    fi
-  done
+  link_all_brains_to_home "$U" "$H"
   return 0
 }
 do_pm2_off() {
@@ -699,6 +776,9 @@ do_check() {
       yes "能写自己的目录" "touch $D/data/.sbx-test && rm -f $D/data/.sbx-test"
       yes "能写自己的家目录" "touch $H/.sbx-test && rm -f $H/.sbx-test"
       yes "能通过软链接访问共享凭证 $SHARED_AUTH" "test -L $H/.gemini/antigravity-cli/antigravity-oauth-token && test -r $H/.gemini/antigravity-cli/antigravity-oauth-token"
+      if [ -f "$SHARED_AUTH/agy/ro/settings.json" ]; then
+        no "改不了共享只读配置 settings.json" "echo x >> $H/.gemini/antigravity-cli/settings.json || cp $SHARED_AUTH/agy/ro/settings.json $SHARED_AUTH/agy/ro/settings.json.bak"
+      fi
       out=$(cd "$D" && timeout 180 agy -p "只回复两个字：好的" ${PROBE_MODEL:+--model $PROBE_MODEL} 2>/dev/null | tail -1)
       case "$out" in *好的*) ok "agy 用这个账号能用（回复：$out）" ;; *) bad "agy 试跑没拿到回复：${out:0:80}" ;; esac
       [ "$SKILL_TESTS" = 1 ] || exit 0
@@ -719,23 +799,17 @@ do_check() {
 }
 
 do_sync_login() {
-  local bot=$1 U H f
-  consolidate_agy_auth || return 1
+  local bot=$1 U H
+  consolidate_all_brains_auth || return 1
   if is_admin_bot "$bot"; then
-    echo "  [$bot] 管理员实例（role=admin，HOME=/root），已将 $AGY_CFG 软链接到共享凭证 $SHARED_AUTH/agy"
+    echo "  [$bot] 管理员实例（role=admin，HOME=/root），已将已登录 CLI 凭证软链接到共享目录 $SHARED_AUTH"
     return 0
   fi
   U=$(user_of "$bot"); H=$HOMEBASE/$bot
   switched "$bot" || { echo "  [$bot] 不在沙箱里，跳过"; return; }
   id "$U" >/dev/null 2>&1 && usermod -aG "$AUTH_GROUP" "$U"
-  install -d -o "$U" -g "$U" -m 700 "$H/.gemini" "$H/.gemini/antigravity-cli"
-  for f in settings.json antigravity-oauth-token; do
-    if [ -f "$SHARED_AUTH/agy/$f" ]; then
-      ln -sfn "$SHARED_AUTH/agy/$f" "$H/.gemini/antigravity-cli/$f"
-      chown -h "$U:$U" "$H/.gemini/antigravity-cli/$f"
-    fi
-  done
-  echo "  [$bot] 已软链接共享 agy 凭证（-> $SHARED_AUTH/agy）"
+  link_all_brains_to_home "$U" "$H"
+  echo "  [$bot] 已同步软链接共享 CLI 凭证（-> $SHARED_AUTH）"
 }
 
 do_rollback() {
@@ -759,7 +833,7 @@ plan_checks() {
   echo "  node：${NODE:-✗没找到}"
   echo "  程序目录：$SELF_REPO$(needs_move && echo "（在 /root、/home 下或别的账号进不去 → 搬到 $TARGET，旧路径留软链接）" || echo "（无需搬迁，目标目录 $REPO）")"
   echo "  角色分层：管理员实例 [${ALL_ADMIN_BOTS:-无}]；沙箱实例 [${ALL_USER_BOTS:-无}]"
-  echo "  共享凭证：$SHARED_AUTH（系统组 $AUTH_GROUP，0660 软链接共享，零副本复制）"
+  echo "  共享凭证：$SHARED_AUTH（系统组 $AUTH_GROUP，token 2770/0660，静态配置 ro/ 0750/0640，软链接零副本）"
   echo "  告警配置：$ALERT_CONF（owner_bot=$(o=$(owner_bot); echo "${o:-未设置}")）"
   if [ "$MANAGED_MEMORY" = 1 ]; then
     echo "  记忆管理：管理员与沙箱实例并存 → 启用 clawbot-manager.service（CLAWBOT_MEMORY_MODE=managed）"
