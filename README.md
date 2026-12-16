@@ -125,7 +125,7 @@ node bin/clawbot.js doctor
 
 | 大脑 ID | CLI 命令 | 非默认调用时的微信回复前缀 | 会话方式 | 共享凭证相对路径（`/var/lib/clawbot/auth/` 下） |
 |---|---|---|---|---|
-| `agy` | `agy` | `【Antigravity】` | 有状态会话（`stdin` `stream-json`） | `agy/antigravity-oauth-token` |
+| `agy` | `agy` | `【Antigravity】` | 有状态会话（`stdin` `stream-json`） | `agy/antigravity-oauth-token-unified`（兼容旧版 `agy/antigravity-oauth-token`） |
 | `codex` | `codex` | `【GPT】` | 有状态会话（`exec resume --json`） | `codex/auth.json` |
 | `claude` | `claude` | `【Claude】` | 有状态会话（`stream-json --resume`） | `claude/.credentials.json` |
 | `gemini` | `gemini` | `【Gemini】` | 自动探测能力（新版走 `--resume` + JSON；`0.1.9` 自动走无状态 5 轮滑窗加四层记忆重放） | `gemini/oauth_creds.json` |

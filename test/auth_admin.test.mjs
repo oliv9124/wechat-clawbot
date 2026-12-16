@@ -41,9 +41,9 @@ function createFixtureLayout(sandbox) {
   fs.mkdirSync(systemdDir, { recursive: true });
 
   const realStarter = path.join(REPO_ROOT, 'bots', 'starter-bot');
-  for (const entry of fs.readdirSync(realStarter)) {
-    if (entry === 'config.json') continue;
-    fs.copyFileSync(path.join(realStarter, entry), path.join(starterDir, entry));
+  for (const entry of fs.readdirSync(realStarter, { withFileTypes: true })) {
+    if (!entry.isFile() || entry.name === 'config.json') continue;
+    fs.copyFileSync(path.join(realStarter, entry.name), path.join(starterDir, entry.name));
   }
 
   const cliEnv = (extra = {}) =>
@@ -80,6 +80,7 @@ function createFixtureLayout(sandbox) {
       systemHomeDir,
       systemdDir,
       sharedAuthDir,
+      ...(IS_ROOT ? { authGroup: 'root' } : {}),
     },
     cliEnv,
   };
@@ -752,6 +753,150 @@ link_all_brains_to_home root "$HOMEBASE/family-bot"`,
       assert.equal(
         fs.realpathSync(path.join(shHomeBase, 'family-bot', '.codex', 'config.toml')),
         fs.realpathSync(path.join(shShared, 'codex', 'ro', 'config.toml')),
+      );
+    }
+  } finally {
+    await sandbox.cleanup();
+  }
+});
+
+test('auth list/sync/logout and install_sandbox.sh support agy 1.5.32 unified token + session alongside legacy token upgrade', async () => {
+  const sandbox = createSandboxEnv();
+  try {
+    const fx = createFixtureLayout(sandbox);
+    addBot({ name: 'admin-bot', ...fx.paths });
+    addBot({ name: 'bot-a', ...fx.paths });
+    addBot({ name: 'bot-b', ...fx.paths });
+
+    const rootAgyDir = path.join(fx.rootHome, '.gemini', 'antigravity-cli');
+    const botAHome = path.join(fx.homeBaseDir, 'bot-a');
+    const botBHome = path.join(fx.homeBaseDir, 'bot-b');
+    fs.mkdirSync(rootAgyDir, { recursive: true });
+    fs.mkdirSync(path.join(botAHome, '.gemini', 'antigravity-cli'), { recursive: true });
+    fs.mkdirSync(path.join(botBHome, '.gemini', 'antigravity-cli'), { recursive: true });
+
+    fs.writeFileSync(path.join(rootAgyDir, 'antigravity-oauth-token'), '{"id_token_email":"old@example.com"}\n', { mode: 0o600 });
+    fs.writeFileSync(path.join(rootAgyDir, 'settings.json'), '{"model":"Gemini 4 Hydrogen (High)"}\n', { mode: 0o600 });
+
+    syncAuth({ brain: 'agy', all: true, ...fx.paths });
+    assert.equal(fs.existsSync(path.join(fx.sharedAuthDir, 'agy', 'antigravity-oauth-token')), true);
+
+    const unifiedToken = '{"id_token_email":"new@example.com","unified":true}\n';
+    fs.unlinkSync(path.join(rootAgyDir, 'antigravity-oauth-token'));
+    fs.writeFileSync(path.join(rootAgyDir, 'antigravity-oauth-token-unified'), unifiedToken, { mode: 0o600 });
+    fs.writeFileSync(path.join(rootAgyDir, 'antigravity-oauth-token-unified-session'), '', { mode: 0o600 });
+
+    const preUpgradeList = listAuth(fx.paths);
+    const rootPre = preUpgradeList.homes.find((h) => h.kind === 'root');
+    assert.equal(rootPre.slots.agy.primary.present, true);
+    assert.equal(path.basename(rootPre.slots.agy.primary.path), 'antigravity-oauth-token-unified');
+    assert.equal(rootPre.slots.agy.primary.linkState, 'copied-file');
+
+    syncAuth({ brain: 'agy', bot: 'bot-a', ...fx.paths });
+
+    const canonicalUnified = path.join(fx.sharedAuthDir, 'agy', 'antigravity-oauth-token-unified');
+    const canonicalSession = path.join(fx.sharedAuthDir, 'agy', 'antigravity-oauth-token-unified-session');
+    const canonicalSettings = path.join(fx.sharedAuthDir, 'agy', 'ro', 'settings.json');
+    const oldLegacyShared = path.join(fx.sharedAuthDir, 'agy', 'antigravity-oauth-token');
+
+    assert.equal(fs.existsSync(canonicalUnified), true);
+    assert.equal(fs.existsSync(canonicalSession), true);
+    assert.equal(fs.existsSync(canonicalSettings), true);
+    assert.equal(fs.existsSync(oldLegacyShared), false);
+    assert.equal(fs.readFileSync(canonicalUnified, 'utf8'), unifiedToken);
+
+    const expectedWritableMode = IS_ROOT ? '0660' : '0600';
+    const expectedRoMode = IS_ROOT ? '0640' : '0600';
+    assert.equal((fs.lstatSync(canonicalUnified).mode & 0o7777).toString(8).padStart(4, '0'), expectedWritableMode);
+    assert.equal((fs.lstatSync(canonicalSession).mode & 0o7777).toString(8).padStart(4, '0'), expectedWritableMode);
+    assert.equal((fs.lstatSync(canonicalSettings).mode & 0o7777).toString(8).padStart(4, '0'), expectedRoMode);
+
+    for (const h of [fx.rootHome, botAHome, botBHome]) {
+      const unifiedLink = path.join(h, '.gemini', 'antigravity-cli', 'antigravity-oauth-token-unified');
+      const sessionLink = path.join(h, '.gemini', 'antigravity-cli', 'antigravity-oauth-token-unified-session');
+      const legacySlot = path.join(h, '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
+      assert.equal(fs.lstatSync(unifiedLink).isSymbolicLink(), true);
+      assert.equal(fs.realpathSync(unifiedLink), fs.realpathSync(canonicalUnified));
+      assert.equal(fs.lstatSync(sessionLink).isSymbolicLink(), true);
+      assert.equal(fs.realpathSync(sessionLink), fs.realpathSync(canonicalSession));
+      assert.throws(() => fs.lstatSync(legacySlot), { code: 'ENOENT' });
+    }
+
+    const postSyncList = listAuth(fx.paths);
+    assert.equal(postSyncList.sharedStore.slots.agy.primary.present, true);
+    assert.equal(path.basename(postSyncList.sharedStore.slots.agy.primary.path), 'antigravity-oauth-token-unified');
+    for (const home of postSyncList.homes) {
+      assert.equal(home.slots.agy.primary.linkState, 'shared-link');
+      assert.equal(home.slots.agy.primary.fingerprint, postSyncList.sharedStore.slots.agy.primary.fingerprint);
+    }
+
+    const postDoctor = runDoctor({ ...fx.paths, envPath: fx.cliEnv().PATH });
+    assert.equal(postDoctor.checks.find((c) => c.id === 'shared-auth-drift')?.status, 'ok');
+
+    const fullLogout = logoutAuth({ brain: 'agy', all: true, includeRoot: true, ...fx.paths });
+    assert.equal(fullLogout.removedFiles.length, 8);
+    assert.deepEqual(findEntriesNamed(sandbox.tmpDir, 'antigravity-oauth-token-unified'), []);
+    assert.deepEqual(findEntriesNamed(sandbox.tmpDir, 'antigravity-oauth-token-unified-session'), []);
+    assert.deepEqual(findEntriesNamed(sandbox.tmpDir, 'antigravity-oauth-token'), []);
+
+    const secondLogout = logoutAuth({ brain: 'agy', all: true, includeRoot: true, ...fx.paths });
+    assert.equal(secondLogout.removedFiles.length, 0);
+    assert.equal(secondLogout.alreadyAbsent.length >= 4, true);
+
+    if (IS_ROOT) {
+      const shShared = path.join(sandbox.tmpDir, 'sh-unified-shared');
+      const shRootHome = path.join(sandbox.tmpDir, 'sh-unified-root');
+      const shHomeBase = path.join(sandbox.tmpDir, 'sh-unified-homebase');
+      fs.mkdirSync(path.join(shRootHome, '.gemini', 'antigravity-cli'), { recursive: true });
+      fs.mkdirSync(path.join(shHomeBase, 'bot-a', '.gemini', 'antigravity-cli'), { recursive: true });
+      fs.writeFileSync(path.join(shRootHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token-unified'), unifiedToken, { mode: 0o600 });
+      fs.writeFileSync(path.join(shRootHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token-unified-session'), '', { mode: 0o600 });
+      fs.writeFileSync(path.join(shRootHome, '.gemini', 'antigravity-cli', 'settings.json'), '{"model":"Gemini 4 Hydrogen (High)"}\n', { mode: 0o600 });
+
+      execFileSync(
+        'bash',
+        [
+          '-c',
+          `eval "$(sed '/^case "\\$MODE" in/,$d' "$1")"
+consolidate_all_brains_auth
+link_all_brains_to_home root "$HOMEBASE/bot-a"`,
+          'bash',
+          INSTALL_SANDBOX_SH,
+        ],
+        {
+          env: fx.cliEnv({
+            REPO: fx.repoDir,
+            SELF_REPO_OVERRIDE: fx.repoDir,
+            AGY_FROM: shRootHome,
+            HOMEBASE: shHomeBase,
+            SHARED_AUTH: shShared,
+            AUTH_GROUP: 'root',
+            ALERT_CONF: fx.alertConfigPath,
+            SYSTEMD_DIR: fx.systemdDir,
+          }),
+          stdio: 'pipe',
+        },
+      );
+
+      assert.equal(
+        fs.realpathSync(path.join(shHomeBase, 'bot-a', '.gemini', 'antigravity-cli', 'antigravity-oauth-token-unified')),
+        fs.realpathSync(path.join(shShared, 'agy', 'antigravity-oauth-token-unified')),
+      );
+      assert.equal(
+        fs.realpathSync(path.join(shHomeBase, 'bot-a', '.gemini', 'antigravity-cli', 'antigravity-oauth-token-unified-session')),
+        fs.realpathSync(path.join(shShared, 'agy', 'antigravity-oauth-token-unified-session')),
+      );
+      assert.equal(
+        (fs.lstatSync(path.join(shShared, 'agy', 'antigravity-oauth-token-unified')).mode & 0o7777).toString(8).padStart(4, '0'),
+        '0660',
+      );
+      assert.equal(
+        (fs.lstatSync(path.join(shShared, 'agy', 'antigravity-oauth-token-unified-session')).mode & 0o7777).toString(8).padStart(4, '0'),
+        '0660',
+      );
+      assert.equal(
+        (fs.lstatSync(path.join(shShared, 'agy', 'ro', 'settings.json')).mode & 0o7777).toString(8).padStart(4, '0'),
+        '0640',
       );
     }
   } finally {
