@@ -84,7 +84,6 @@ function resolveSingleBotTarget(paths, explicitBot) {
   if (explicitBot) return explicitBot;
   const status = getStatus(paths);
   if (status.bots.length === 1) return status.bots[0].name;
-  if (status.bots.some((b) => b.name === 'starter-bot') && status.bots.length === 0) return 'starter-bot';
   if (status.bots.length === 0) {
     throw new Error('No configured bots found. Run "clawbot bot add <name>" first.');
   }
