@@ -699,9 +699,9 @@ test('Claude commands, model/effort menus, custom settings.json model priority, 
   fs.mkdirSync(systemdDir, { recursive: true });
 
   const realStarter = path.join(REPO_ROOT, 'bots', 'starter-bot');
-  for (const entry of fs.readdirSync(realStarter)) {
-    if (entry === 'config.json') continue;
-    fs.copyFileSync(path.join(realStarter, entry), path.join(starterDir, entry));
+  for (const entry of fs.readdirSync(realStarter, { withFileTypes: true })) {
+    if (!entry.isFile() || entry.name === 'config.json') continue;
+    fs.copyFileSync(path.join(realStarter, entry.name), path.join(starterDir, entry.name));
   }
 
   const adminPaths = {

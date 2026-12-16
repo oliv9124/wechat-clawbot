@@ -95,7 +95,7 @@ WeChat ClawBot includes four coding CLI adapters under `core/brains/`:
 
 | Brain ID | CLI binary | WeChat reply tag on non-default turns | Session mode | Shared credential path under `/var/lib/clawbot/auth/` |
 |---|---|---|---|---|
-| `agy` | `agy` | `【Antigravity】` | Stateful `stream-json` over `stdin` | `agy/antigravity-oauth-token` |
+| `agy` | `agy` | `【Antigravity】` | Stateful `stream-json` over `stdin` | `agy/antigravity-oauth-token-unified` (or legacy `agy/antigravity-oauth-token`) |
 | `codex` | `codex` | `【GPT】` | Stateful `exec resume --json` over `stdin` | `codex/auth.json` |
 | `claude` | `claude` | `【Claude】` | Stateful `stream-json --resume` over `stdin` | `claude/.credentials.json` |
 | `gemini` | `gemini` | `【Gemini】` | Auto-probed `--resume` and JSON when supported, or stateless 5-turn history plus 4-layer memory replay on `0.1.9` | `gemini/oauth_creds.json` |

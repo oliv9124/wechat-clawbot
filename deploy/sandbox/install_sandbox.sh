@@ -505,9 +505,54 @@ consolidate_one_brain_auth() {
   done
   return 0
 }
+agy_primary_name() {
+  if [ -f "$AGY_FROM/.gemini/antigravity-cli/antigravity-oauth-token-unified" ] && [ ! -L "$AGY_FROM/.gemini/antigravity-cli/antigravity-oauth-token-unified" ]; then
+    echo "antigravity-oauth-token-unified"
+  elif [ -f "$SHARED_AUTH/agy/antigravity-oauth-token-unified" ]; then
+    echo "antigravity-oauth-token-unified"
+  elif [ -f "$AGY_FROM/.gemini/antigravity-cli/antigravity-oauth-token" ] && [ ! -L "$AGY_FROM/.gemini/antigravity-cli/antigravity-oauth-token" ]; then
+    echo "antigravity-oauth-token"
+  elif [ -f "$SHARED_AUTH/agy/antigravity-oauth-token" ]; then
+    echo "antigravity-oauth-token"
+  elif [ -f "$AGY_FROM/.gemini/antigravity-cli/antigravity-oauth-token-unified" ]; then
+    echo "antigravity-oauth-token-unified"
+  else
+    echo "antigravity-oauth-token"
+  fi
+}
+agy_stale_primary_name() {
+  if [ "$1" = "antigravity-oauth-token-unified" ]; then
+    echo "antigravity-oauth-token"
+  else
+    echo "antigravity-oauth-token-unified"
+  fi
+}
 consolidate_all_brains_auth() {
   do_shared_auth || return 1
-  consolidate_one_brain_auth agy 1 ".gemini/antigravity-cli" "antigravity-oauth-token" "settings.json" || return 1
+  local agy_prim stale_prim h hu stale_target stale_real expected_stale_real
+  agy_prim=$(agy_primary_name)
+  stale_prim=$(agy_stale_primary_name "$agy_prim")
+  consolidate_one_brain_auth agy 1 ".gemini/antigravity-cli" "$agy_prim" "settings.json" || return 1
+  consolidate_one_brain_auth agy 0 ".gemini/antigravity-cli" "antigravity-oauth-token-unified-session" || return 1
+  expected_stale_real=$(readlink -f "$SHARED_AUTH/agy/$stale_prim" 2>/dev/null || echo "$SHARED_AUTH/agy/$stale_prim")
+  for h in "$HOMEBASE"/*; do
+    [ -d "$h" ] || continue
+    if [ -L "$h/.gemini/antigravity-cli/$stale_prim" ]; then
+      stale_target=$(readlink "$h/.gemini/antigravity-cli/$stale_prim" 2>/dev/null || true)
+      stale_real=$(readlink -f "$h/.gemini/antigravity-cli/$stale_prim" 2>/dev/null || true)
+      if [ "$stale_target" = "$SHARED_AUTH/agy/$stale_prim" ] || [ "$stale_real" = "$expected_stale_real" ]; then
+        ln -sfn "$SHARED_AUTH/agy/$agy_prim" "$h/.gemini/antigravity-cli/$agy_prim"
+        hu=$(user_of "$(basename "$h")")
+        id "$hu" >/dev/null 2>&1 && chown -h "$hu:$hu" "$h/.gemini/antigravity-cli/$agy_prim"
+        if [ -f "$SHARED_AUTH/agy/antigravity-oauth-token-unified-session" ]; then
+          ln -sfn "$SHARED_AUTH/agy/antigravity-oauth-token-unified-session" "$h/.gemini/antigravity-cli/antigravity-oauth-token-unified-session"
+          id "$hu" >/dev/null 2>&1 && chown -h "$hu:$hu" "$h/.gemini/antigravity-cli/antigravity-oauth-token-unified-session"
+        fi
+        rm -f "$h/.gemini/antigravity-cli/$stale_prim"
+      fi
+    fi
+  done
+  rm -f "$AGY_FROM/.gemini/antigravity-cli/$stale_prim" "$SHARED_AUTH/agy/$stale_prim"
   consolidate_one_brain_auth codex 0 ".codex" "auth.json" "config.toml" || return 1
   consolidate_one_brain_auth claude 0 ".claude" ".credentials.json" "settings.json" "settings.local.json" || return 1
   consolidate_one_brain_auth gemini 0 ".gemini" "oauth_creds.json" "settings.json" || return 1
@@ -534,8 +579,12 @@ link_one_brain_to_home() {
   done
 }
 link_all_brains_to_home() {
-  local U=$1 H=$2
-  link_one_brain_to_home "$U" "$H" agy ".gemini/antigravity-cli" "antigravity-oauth-token" "settings.json"
+  local U=$1 H=$2 agy_prim stale_prim
+  agy_prim=$(agy_primary_name)
+  stale_prim=$(agy_stale_primary_name "$agy_prim")
+  link_one_brain_to_home "$U" "$H" agy ".gemini/antigravity-cli" "$agy_prim" "settings.json"
+  link_one_brain_to_home "$U" "$H" agy ".gemini/antigravity-cli" "antigravity-oauth-token-unified-session"
+  rm -f "$H/.gemini/antigravity-cli/$stale_prim"
   link_one_brain_to_home "$U" "$H" codex ".codex" "auth.json" "config.toml"
   link_one_brain_to_home "$U" "$H" claude ".claude" ".credentials.json" "settings.json" "settings.local.json"
   link_one_brain_to_home "$U" "$H" gemini ".gemini" "oauth_creds.json" "settings.json"
@@ -777,7 +826,7 @@ do_check() {
       no "写不了 /etc" "touch /etc/.sbx-test"
       yes "能写自己的目录" "touch $D/data/.sbx-test && rm -f $D/data/.sbx-test"
       yes "能写自己的家目录" "touch $H/.sbx-test && rm -f $H/.sbx-test"
-      yes "能通过软链接访问共享凭证 $SHARED_AUTH" "test -L $H/.gemini/antigravity-cli/antigravity-oauth-token && test -r $H/.gemini/antigravity-cli/antigravity-oauth-token"
+      yes "能通过软链接访问共享凭证 $SHARED_AUTH" "(test -L $H/.gemini/antigravity-cli/antigravity-oauth-token-unified && test -r $H/.gemini/antigravity-cli/antigravity-oauth-token-unified) || (test -L $H/.gemini/antigravity-cli/antigravity-oauth-token && test -r $H/.gemini/antigravity-cli/antigravity-oauth-token)"
       if [ -f "$SHARED_AUTH/agy/ro/settings.json" ]; then
         no "改不了共享只读配置 settings.json" "echo x >> $H/.gemini/antigravity-cli/settings.json || cp $SHARED_AUTH/agy/ro/settings.json $SHARED_AUTH/agy/ro/settings.json.bak"
       fi
@@ -840,7 +889,7 @@ plan_checks() {
   if [ "$MANAGED_MEMORY" = 1 ]; then
     echo "  记忆管理：管理员与沙箱实例并存 → 启用 clawbot-manager.service（CLAWBOT_MEMORY_MODE=managed）"
   fi
-  echo "  agy：源目录 $AGY_FROM；程序 $([ -n "$(agy_bin)" ] && echo "$(agy_bin)" || echo ✗没找到)；登录 $( ([ -f "$AGY_CFG/antigravity-oauth-token" ] || [ -f "$SHARED_AUTH/agy/antigravity-oauth-token" ]) && echo 有 || echo ✗没有，先登录)"
+  echo "  agy：源目录 $AGY_FROM；程序 $([ -n "$(agy_bin)" ] && echo "$(agy_bin)" || echo ✗没找到)；登录 $( ([ -f "$AGY_CFG/antigravity-oauth-token-unified" ] || [ -f "$AGY_CFG/antigravity-oauth-token" ] || [ -f "$SHARED_AUTH/agy/antigravity-oauth-token-unified" ] || [ -f "$SHARED_AUTH/agy/antigravity-oauth-token" ]) && echo 有 || echo ✗没有，先登录)"
   echo "  技能缓存：$(for c in ms-playwright huggingface; do printf '%s %s；' "$c" "$( [ -d "$CACHE/$c" ] && echo 已有 || ( [ -d "$AGY_FROM/.cache/$c" ] && du -sh "$AGY_FROM/.cache/$c" | cut -f1 ) || echo 没有，用到的技能装好后再放进 "$CACHE")"; done)"
   echo "  PM2：$(pm2_user >/dev/null && echo "在 $(pm2_user) 账号下跑" || echo 没在跑)；本机设置：$([ -f "$CONF" ] && echo "$CONF" || echo 没有，用默认值)"
   echo "  沙箱里隐藏的路径（InaccessiblePaths）：$EFFECTIVE_HIDE"
