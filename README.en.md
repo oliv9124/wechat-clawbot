@@ -178,7 +178,7 @@ Every process inside a container runs as `uid 1000` (`clawbot`). Never mount the
 On a Linux server with `root` and `systemd` 239 or newer, `deploy/sandbox/install_sandbox.sh` enforces OS user and filesystem boundaries across two roles:
 
 - **`admin` role (`owner_bot`).** Bound to the first bot added (`owner_bot` in `alert.json`), runs with `10-root.conf` and `clawbot-manager.service`, and can run cross-bot memory inspection or undo commands (`<bot>改动`, `撤销 <bot> <n>`).
-- **`user` role.** Runs under a dedicated low-privilege Unix user `clawbot-<name>` inside a `1G` memory and CPU-capped `systemd` slice (`clawbot-<name>.slice`) with read-only code, `NoNewPrivileges=yes`, and `InaccessiblePaths` hiding `/root`, `/home`, other bots, and host projects. Both roles read and refresh `/var/lib/clawbot/auth/<brain>/` (`2770 root:clawbot-auth`, files `0660`) through `SupplementaryGroups=clawbot-auth` symlinks.
+- **`user` role.** Runs under a dedicated low-privilege Unix user `clawbot-<name>` inside a `1G` memory and CPU-capped `systemd` slice (`clawbot-<name>.slice`) with read-only code, `NoNewPrivileges=yes`, and `InaccessiblePaths` hiding `/root`, `/home`, other bots, and host projects. Both roles read and refresh OAuth tokens under `/var/lib/clawbot/auth/<brain>/` (`2770 root:clawbot-auth`, files `0660`) while static CLI configs live in `/var/lib/clawbot/auth/<brain>/ro/` (`0750 root:clawbot-auth`, files `0640`, read-only to sandboxes) through `SupplementaryGroups=clawbot-auth` symlinks.
 
 ```bash
 sudo bash deploy/sandbox/install_sandbox.sh plan

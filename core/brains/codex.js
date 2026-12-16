@@ -275,7 +275,15 @@ export function runCodex(promptText, threadId = null, freshPrompt = null, tagsFi
         const kind = error?.killed ? 'timeout'
           : /log ?in|401|unauthori[sz]ed|refresh.?token/i.test(`${tail} ${failure}`) ? 'auth'
             : CODEX_QUOTA_ERROR.test(`${tail} ${failure}`) ? 'quota' : 'error';
-        if (kind === 'quota') { try { noteCodexQuota(codexTokenInfo(thread, codexHome).rateLimits, botRoot); } catch {} }
+        let resetsAt = null;
+        if (kind === 'quota') {
+          try {
+            const rl = codexTokenInfo(thread, codexHome).rateLimits;
+            noteCodexQuota(rl, botRoot);
+            const win = [rl?.secondary, rl?.primary].find((x) => x && Number(x.resets_at) * 1000 > Date.now());
+            if (win) resetsAt = Number(win.resets_at) * 1000;
+          } catch {}
+        }
         if (threadId && kind === 'error') {
           console.warn(`[Codex] 会话 ${threadId} 接不上，开新会话重试`);
           return runCodex(freshPrompt || promptText, null, null, tagsPath, { botRoot, env })
@@ -285,6 +293,8 @@ export function runCodex(promptText, threadId = null, freshPrompt = null, tagsFi
         console.error(`[Codex exec error]: ${kind} ${failure || tail || `exit ${error?.code ?? '-'}`}`);
         const err = new Error(`Codex processing failed: ${failure || tail || 'no reply'}`);
         err.agentFailure = kind;
+        err.brain = 'codex';
+        if (kind === 'quota') err.quota = { resetsAt };
         err.tags = tags;
         if (model) err.chosenModel = model;
         return reject(err);

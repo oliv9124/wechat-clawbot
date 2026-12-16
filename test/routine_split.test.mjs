@@ -48,13 +48,18 @@ import {
   resolveBotName,
   parseBrainCommand,
   agyQuotaNotice,
+  brainQuotaNotice,
+  formatTurnErrorReply,
   brainCommandReply,
 } from '../core/routine/commands.js';
 import {
   BRAIN_ADAPTERS,
+  executeBrainTurn,
   getBrainAdapter,
   listBrainAdapters,
+  resetAllBrainConversations,
   resolveTurnBrain,
+  selectTurnConversation,
 } from '../core/brains/index.js';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -635,7 +640,7 @@ const promptText = inputEvent?.message?.content?.[0]?.text || '';
 fs.appendFileSync(${JSON.stringify(agyCaptureFile)}, JSON.stringify({ args, promptText }) + '\\n', 'utf8');
 const isSlow = promptText.includes('耗时视频渲染任务');
 if (isSlow) {
-  await new Promise((r) => setTimeout(r, 340));
+  await new Promise((r) => setTimeout(r, 1250));
   fs.mkdirSync(${JSON.stringify(path.dirname(videoFile))}, { recursive: true });
   fs.writeFileSync(${JSON.stringify(videoFile)}, Buffer.alloc(256, 0x42));
   process.stdout.write(JSON.stringify({
@@ -688,8 +693,8 @@ process.stdout.write(JSON.stringify({ type: 'turn.completed', usage: { input_tok
   serverProc = spawn(process.execPath, [ROUTINE_SERVER_PATH], {
     cwd: sb.botDir,
     env: sb.env({
-      ROUTINE_MERGE_TEXT_WAIT_MS: '80',
-      ROUTINE_SOFT_TIMEOUT_MS: '150',
+      ROUTINE_MERGE_TEXT_WAIT_MS: '160',
+      ROUTINE_SOFT_TIMEOUT_MS: '700',
       ROUTINE_PUSH_MIN_INTERVAL_MS: '30',
       HOME: sb.tmpDir,
     }),
@@ -810,4 +815,320 @@ process.stdout.write(JSON.stringify({ type: 'turn.completed', usage: { input_tok
   const brainStateS4 = JSON.parse(fs.readFileSync(path.join(sb.botDir, 'data', 'state', 'brain.json'), 'utf8'));
   assert.equal(brainStateS4.mode, 'codex');
   assert.equal(brainStateS4.menu, null);
+});
+
+test('quota error replies, legacy boolean brain switches, codex self-fallback guard, and cross-brain side conversations behave safely', async (t) => {
+  const sb = createSandboxEnv({ botName: 'quota-guard-bot' });
+  t.after(async () => {
+    await sb.cleanup();
+  });
+
+  assert.deepEqual(allowedBrains({}), ['agy']);
+  assert.deepEqual(allowedBrains({ codex_brain: true }), ['agy', 'codex']);
+  assert.deepEqual(allowedBrains({ claude_brain: true }), ['agy', 'claude']);
+  assert.deepEqual(allowedBrains({ gemini_brain: true }), ['agy', 'gemini']);
+  assert.deepEqual(
+    allowedBrains({ codex_brain: true, claude_brain: true, gemini_brain: true }),
+    ['agy', 'codex', 'claude', 'gemini']
+  );
+  assert.deepEqual(
+    allowedBrains({ allowed_brains: ['agy', 'gemini'], claude_brain: true, codex_brain: true }),
+    ['agy', 'gemini']
+  );
+
+  const resetMs = Date.now() + 2 * 3600_000;
+  const claudeErr = Object.assign(new Error('Claude processing failed (quota): 429 rate_limit_error'), {
+    agentFailure: 'quota',
+    brain: 'claude',
+    quota: { resetsAt: resetMs },
+  });
+  const claudeSyncReply = formatTurnErrorReply(claudeErr, {
+    rawConfig: { default_brain: 'agy', allowed_brains: ['agy', 'claude'] },
+    isBackground: false,
+  });
+  assert.match(claudeSyncReply, /Claude 大脑触发了限流或额度已用完/);
+  assert.match(claudeSyncReply, /大约.*恢复/);
+  assert.match(claudeSyncReply, /切回默认大脑/);
+
+  const geminiErr = Object.assign(new Error('Gemini processing failed (quota): RESOURCE_EXHAUSTED'), {
+    agentFailure: 'quota',
+    brain: 'gemini',
+    quota: { resetsAt: null },
+  });
+  const geminiBgReply = formatTurnErrorReply(geminiErr, {
+    rawConfig: { default_brain: 'gemini', allowed_brains: ['gemini', 'claude'] },
+    isBackground: true,
+  });
+  assert.match(geminiBgReply, /【后台任务执行提醒】/);
+  assert.match(geminiBgReply, /默认大脑（Gemini）触发了限流或额度已用完/);
+  assert.match(geminiBgReply, /切到 claude/);
+  assert.doesNotMatch(geminiBgReply, /切到 GPT/);
+
+  const codexCountFile = path.join(sb.tmpDir, 'codex-quota-invocations.txt');
+  sb.createFakeBinary(
+    'codex',
+    `import fs from 'node:fs';
+fs.appendFileSync(${JSON.stringify(codexCountFile)}, '1\\n', 'utf8');
+process.stderr.write('429 usage_limit_reached\\n');
+process.exit(1);
+`
+  );
+  const origPath = process.env.PATH;
+  const origCodexHome = process.env.CLAWBOT_CODEX_HOME;
+  process.env.PATH = sb.env().PATH;
+  process.env.CLAWBOT_CODEX_HOME = path.join(sb.tmpDir, '.codex');
+  try {
+    let caught = null;
+    try {
+      await executeBrainTurn({
+        brainId: 'codex',
+        fullMessage: '测试唯一 GPT 大脑额度耗尽不递归',
+        currentConvId: null,
+        freshMessage: '测试唯一 GPT 大脑额度耗尽不递归',
+        replyTagsFile: newReplyTagsFile(sb.botDir),
+        useMainConversation: true,
+        promptHead: 'HEAD',
+        promptTail: '\nTAIL',
+        freshRecent: '',
+        botRoot: sb.botDir,
+        rawConfig: { default_brain: 'codex', allowed_brains: ['codex'] },
+      });
+    } catch (err) {
+      caught = err;
+    }
+    assert.ok(caught);
+    assert.equal(caught.agentFailure, 'quota');
+    assert.equal(caught.brain, 'codex');
+    const invocations = fs.readFileSync(codexCountFile, 'utf8').trim().split('\n').filter(Boolean);
+    assert.equal(invocations.length, 1);
+
+    const codexOnlyNotice = formatTurnErrorReply(caught, {
+      rawConfig: { default_brain: 'codex', allowed_brains: ['codex'] },
+    });
+    assert.match(codexOnlyNotice, /默认大脑（GPT）触发了限流或额度已用完/);
+    assert.doesNotMatch(codexOnlyNotice, /切到/);
+  } finally {
+    process.env.PATH = origPath;
+    if (origCodexHome === undefined) delete process.env.CLAWBOT_CODEX_HOME;
+    else process.env.CLAWBOT_CODEX_HOME = origCodexHome;
+  }
+
+  const sideConversation = { epoch: 2, generation: 5, id: 'agy-side-conv-1', brain: 'agy', running: false };
+  const switchedSide = selectTurnConversation({
+    brainId: 'claude',
+    useMainConversation: false,
+    sideConversation,
+    sideEpoch: 2,
+    generation: 5,
+    botRoot: sb.botDir,
+  });
+  assert.equal(switchedSide.useSide, true);
+  assert.equal(switchedSide.currentConvId, null);
+  assert.equal(sideConversation.brain, 'claude');
+  assert.equal(sideConversation.id, null);
+
+  sideConversation.running = false;
+  const retryClaudeSide = selectTurnConversation({
+    brainId: 'claude',
+    useMainConversation: false,
+    sideConversation,
+    sideEpoch: 2,
+    generation: 5,
+    botRoot: sb.botDir,
+  });
+  assert.equal(retryClaudeSide.currentConvId, null);
+});
+
+test('live multi-brain reset clears agy, codex, claude, and gemini sessions so next turns omit --resume and log exact brain labels', async (t) => {
+  const sb = createSandboxEnv({ botName: 'reset-all-bot' });
+  const mockIlink = await startMockIlinkWithCdn();
+  const routinePort = await getFreePort();
+  const agyCap = path.join(sb.tmpDir, 'rst-agy.jsonl');
+  const codexCap = path.join(sb.tmpDir, 'rst-codex.jsonl');
+  const claudeCap = path.join(sb.tmpDir, 'rst-claude.jsonl');
+  const geminiCap = path.join(sb.tmpDir, 'rst-gemini.jsonl');
+
+  let serverProc = null;
+  let serverLogs = '';
+
+  t.after(async () => {
+    if (serverProc && serverProc.exitCode === null && serverProc.signalCode === null) {
+      await new Promise((resolve) => {
+        serverProc.once('close', () => resolve());
+        serverProc.kill('SIGTERM');
+      });
+    }
+    await mockIlink.close();
+    await sb.cleanup();
+  });
+
+  fs.writeFileSync(
+    path.join(sb.botDir, 'config.json'),
+    JSON.stringify({
+      port: routinePort,
+      webhook_key: 'rst-key',
+      base_url: mockIlink.baseUrl,
+      bot_token: 'tok-rst-1',
+      authorized_user_id: 'u_rst_1',
+      user_nickname: '主人',
+      bot_name: 'reset-all-bot',
+      default_brain: 'agy',
+      allowed_brains: ['agy', 'codex', 'claude', 'gemini'],
+    }, null, 2),
+    'utf8'
+  );
+
+  sb.createFakeBinary(
+    'agy',
+    `import fs from 'node:fs';
+const args = process.argv.slice(2);
+const rawStdin = fs.readFileSync(0, 'utf8').trim();
+const promptText = JSON.parse(rawStdin)?.message?.content?.[0]?.text || '';
+fs.appendFileSync(${JSON.stringify(agyCap)}, JSON.stringify({ args }) + '\\n', 'utf8');
+process.stdout.write(JSON.stringify({
+  event: 'result',
+  result: { status: 'OK', conversation_id: 'agy-sess-old', response: 'AGY回复:' + (args.includes('--resume') ? 'RESUMED' : 'FRESH'), usage: { input_tokens: 90, output_tokens: 10 } }
+}) + '\\n');
+`
+  );
+
+  sb.createFakeBinary(
+    'codex',
+    `import fs from 'node:fs';
+const args = process.argv.slice(2);
+fs.readFileSync(0, 'utf8');
+fs.appendFileSync(${JSON.stringify(codexCap)}, JSON.stringify({ args }) + '\\n', 'utf8');
+const isResume = args[0] === 'exec' && args[1] === 'resume';
+process.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: '22222222-3333-4444-5555-666666666666' }) + '\\n');
+process.stdout.write(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'GPT回复:' + (isResume ? 'RESUMED' : 'FRESH') } }) + '\\n');
+process.stdout.write(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 80, cached_input_tokens: 0, output_tokens: 10 } }) + '\\n');
+`
+  );
+
+  sb.createFakeBinary(
+    'claude',
+    `import fs from 'node:fs';
+const args = process.argv.slice(2);
+fs.readFileSync(0, 'utf8');
+fs.appendFileSync(${JSON.stringify(claudeCap)}, JSON.stringify({ args }) + '\\n', 'utf8');
+const isResume = args.includes('--resume');
+process.stdout.write(JSON.stringify({
+  type: 'result',
+  subtype: 'success',
+  is_error: false,
+  session_id: '33333333-4444-5555-6666-777777777777',
+  result: 'Claude回复:' + (isResume ? 'RESUMED' : 'FRESH'),
+  usage: { input_tokens: 75, output_tokens: 10 }
+}) + '\\n');
+`
+  );
+
+  sb.createFakeBinary(
+    'gemini',
+    `import fs from 'node:fs';
+const args = process.argv.slice(2);
+if (args.includes('--help')) {
+  process.stdout.write('Options:\\n  -o, --output-format <format>\\n  -r, --resume <session>\\n');
+  process.exit(0);
+}
+fs.readFileSync(0, 'utf8');
+fs.appendFileSync(${JSON.stringify(geminiCap)}, JSON.stringify({ args }) + '\\n', 'utf8');
+const isResume = args.includes('--resume');
+process.stdout.write(JSON.stringify({
+  session_id: '44444444-5555-6666-7777-888888888888',
+  response: 'Gemini回复:' + (isResume ? 'RESUMED' : 'FRESH'),
+  stats: { input_tokens: 60 }
+}) + '\\n');
+`
+  );
+
+  serverProc = spawn(process.execPath, [ROUTINE_SERVER_PATH], {
+    cwd: sb.botDir,
+    env: sb.env({
+      ROUTINE_MERGE_TEXT_WAIT_MS: '60',
+      ROUTINE_SOFT_TIMEOUT_MS: '700',
+      HOME: sb.tmpDir,
+    }),
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  serverProc.stdout.on('data', (d) => { serverLogs += d.toString('utf8'); });
+  serverProc.stderr.on('data', (d) => { serverLogs += d.toString('utf8'); });
+
+  const baseUrl = `http://127.0.0.1:${routinePort}`;
+  await waitForCondition(async () => {
+    try { return (await fetch(`${baseUrl}/health`)).status === 200; } catch { return false; }
+  }, { label: 'reset-all-bot /health' });
+
+  let seq = 0;
+  const sendTurn = async (text) => {
+    seq++;
+    const before = mockIlink.calls.sendmessage.length;
+    const res = await postWebhook(baseUrl, 'rst-key', {
+      message_id: `m-${seq}`,
+      from_user_id: 'u_rst_1',
+      message_text: text,
+      context_token: `c-${seq}`,
+    });
+    assert.equal(res.status, 200);
+    await waitForCondition(() => mockIlink.calls.sendmessage.length > before, {
+      label: `turn ${seq} (${text})\n${serverLogs}`,
+    });
+    return mockIlink.calls.sendmessage[mockIlink.calls.sendmessage.length - 1].body.msg.item_list[0].text_item.text;
+  };
+
+  assert.equal(await sendTurn('第一轮用默认agy'), 'AGY回复:FRESH');
+  await sendTurn('切到 GPT');
+  assert.equal(await sendTurn('第一轮用gpt'), '【GPT】GPT回复:FRESH');
+  await sendTurn('切到 claude');
+  assert.equal(await sendTurn('第一轮用claude'), '【Claude】Claude回复:FRESH');
+  await sendTurn('切到 gemini');
+  assert.equal(await sendTurn('第一轮用gemini'), '【Gemini】Gemini回复:FRESH');
+
+  assert.match(serverLogs, /\[Antigravity 思考中\.\.\.\]/);
+  assert.match(serverLogs, /\[Antigravity 回复\]:/);
+  assert.match(serverLogs, /\[GPT 思考中\.\.\.\]/);
+  assert.match(serverLogs, /\[GPT 回复\]:/);
+  assert.match(serverLogs, /\[Claude 思考中\.\.\.\]/);
+  assert.match(serverLogs, /\[Claude 回复\]:/);
+  assert.match(serverLogs, /\[Gemini 思考中\.\.\.\]/);
+  assert.match(serverLogs, /\[Gemini 回复\]:/);
+
+  for (const [file, expectedId] of [
+    ['routine.json', 'agy-sess-old'],
+    ['codex.json', '22222222-3333-4444-5555-666666666666'],
+    ['claude.json', '33333333-4444-5555-6666-777777777777'],
+    ['gemini.json', '44444444-5555-6666-7777-888888888888'],
+  ]) {
+    const st = JSON.parse(fs.readFileSync(path.join(sb.botDir, 'data', 'state', file), 'utf8'));
+    assert.equal(st.conversation_id, expectedId);
+  }
+
+  const resetReply = await sendTurn('新会话');
+  assert.match(resetReply, /已开启全新对话/);
+
+  for (const file of ['routine.json', 'codex.json', 'claude.json', 'gemini.json']) {
+    const st = JSON.parse(fs.readFileSync(path.join(sb.botDir, 'data', 'state', file), 'utf8'));
+    assert.equal(st.conversation_id, null, `${file} conversation_id should be null after reset`);
+    assert.equal(st.conversation_tokens, 0, `${file} conversation_tokens should be 0 after reset`);
+  }
+
+  assert.equal(await sendTurn('重置后gemini'), '【Gemini】Gemini回复:FRESH');
+  await sendTurn('切到 claude');
+  assert.equal(await sendTurn('重置后claude'), '【Claude】Claude回复:FRESH');
+  await sendTurn('切到 GPT');
+  assert.equal(await sendTurn('重置后gpt'), '【GPT】GPT回复:FRESH');
+  await sendTurn('切回默认大脑');
+  assert.equal(await sendTurn('重置后agy'), 'AGY回复:FRESH');
+
+  const readCalls = (p) => fs.readFileSync(p, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.equal(readCalls(agyCap)[1].args.includes('--resume'), false);
+  assert.equal(readCalls(codexCap)[1].args[1] === 'resume', false);
+  assert.equal(readCalls(claudeCap)[1].args.includes('--resume'), false);
+  assert.equal(readCalls(geminiCap)[1].args.includes('--resume'), false);
+
+  const clearedDirect = resetAllBrainConversations(sb.botDir);
+  assert.equal(clearedDirect.includes('routine'), true);
+  assert.equal(clearedDirect.includes('codex'), true);
+  assert.equal(clearedDirect.includes('claude'), true);
+  assert.equal(clearedDirect.includes('gemini'), true);
 });

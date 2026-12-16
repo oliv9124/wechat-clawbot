@@ -159,7 +159,7 @@ process.stdout.write(JSON.stringify({
   serverProc = spawn(process.execPath, [ROUTINE_SERVER_PATH], {
     cwd: sb.botDir,
     env: sb.env({
-      ROUTINE_MERGE_TEXT_WAIT_MS: '80',
+      ROUTINE_MERGE_TEXT_WAIT_MS: '160',
       HOME: sb.tmpDir,
       USERPROFILE: sb.tmpDir,
     }),

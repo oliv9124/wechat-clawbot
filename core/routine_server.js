@@ -18,11 +18,11 @@ import {
 } from './routine/delivery.js';
 import { createChatLogger } from './routine/memory_loader.js';
 import {
-  readRawBotConfig, isBrainAllowed, parseBrainCommand, formatTurnErrorReply,
+  BRAIN_LABELS, readRawBotConfig, isBrainAllowed, parseBrainCommand, formatTurnErrorReply,
   brainCommandReply, checkCodexIdle, handleCredentialTurn, handleSystemCommandTurn,
 } from './routine/commands.js';
 import {
-  resolveTurnBrain, totalActiveBrains, selectTurnConversation,
+  getBrainAdapter, resetAllBrainConversations, resolveTurnBrain, totalActiveBrains, selectTurnConversation,
   saveTurnConversation, buildTurnPrompts, executeBrainTurn,
 } from './brains/index.js';
 import { getCodexHome } from './brains/codex.js';
@@ -61,9 +61,9 @@ let pumping = false;
 let mainConversationBusy = false;
 let mainConversationGeneration = 0;
 let mainBusyEpoch = 0;
-let sideConversation = { epoch: -1, generation: -1, id: null, running: false };
+let sideConversation = { epoch: -1, generation: -1, id: null, brain: null, running: false };
 const resetSideConversation = (epoch = -1) => {
-  sideConversation = { epoch, generation: mainConversationGeneration, id: null, running: false };
+  sideConversation = { epoch, generation: mainConversationGeneration, id: null, brain: null, running: false };
 };
 
 async function handleWechatTask(task) {
@@ -103,7 +103,7 @@ async function handleWechatTask(task) {
   if (RESET_COMMAND.test(message_text)) {
     mainConversationGeneration++;
     resetSideConversation(mainConversationBusy ? mainBusyEpoch : -1);
-    saveRuntimeState('routine', { conversation_id: null, conversation_tokens: 0 });
+    resetAllBrainConversations(botRoot);
     appendLog(RESET_MARKER);
     const resetNotice = '已开启全新对话：之前的聊天上下文已经清空。长期记忆档案仍然保留，如果要删掉某条长期记忆，直接告诉我就好。';
     if (from_user_id && context_token) await sendWechatReply(from_user_id, context_token, resetNotice, config);
@@ -155,9 +155,10 @@ async function handleWechatTask(task) {
     return null;
   }
   const brain = turnBrain.brainId;
+  const brainLabel = BRAIN_LABELS[brain] || getBrainAdapter(brain)?.label || brain || 'Antigravity';
 
   if (from_user_id && context_token) await sendWechatTyping(from_user_id, context_token, 1, config);
-  console.log(brain === 'codex' ? '[GPT 思考中...]' : '[Antigravity 思考中...]');
+  console.log(`[${brainLabel} 思考中...]`);
 
   const useMainConversation = !mainConversationBusy;
   const generation = mainConversationGeneration;
@@ -189,7 +190,11 @@ async function handleWechatTask(task) {
     const releaseSide = (res) => {
       if (sideConversation.epoch !== sideEpoch || sideConversation.generation !== generation) return;
       sideConversation.running = false;
-      if (res?.conversationId && res.brain !== 'codex') sideConversation.id = res.conversationId;
+      const resAdapter = getBrainAdapter(res?.brain);
+      if (res?.conversationId && res.brain !== 'codex' && !resAdapter?.stateless) {
+        sideConversation.id = res.conversationId;
+        sideConversation.brain = res.brain;
+      }
     };
     agentPromise.then(releaseSide, () => releaseSide(null));
   }
@@ -216,7 +221,7 @@ async function handleWechatTask(task) {
     activeBackgroundTasks.delete(taskKey);
     await deliverFastTurnResult({
       raceResult,
-      brainLabel: brain === 'codex' ? 'GPT' : 'Antigravity',
+      brainLabel,
       fromUserId: from_user_id,
       contextToken: context_token,
       messageText: message_text,
