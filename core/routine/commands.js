@@ -7,6 +7,7 @@ import {
   writeJsonAtomic,
 } from '../wechat_reply.js';
 import { listPending } from '../inbox.js';
+import { UPGRADE_COMMAND, STATUS_QUESTION } from './merger.js';
 import { ownerBotName, findBotByName, parseMemoryCommand, showChanges, undoItems } from '../memory_history.js';
 import { parseCredentialCommand, saveSkillCredential, credentialHelp, isInstalled } from '../skills.js';
 import {
@@ -411,8 +412,6 @@ export async function checkCodexIdle({
   return true;
 }
 
-const UPGRADE_RE = /^\s*(\/upgrade|\/update|更新系统|系统更新|升级系统|检查更新|更新机器人|升级机器人|机器人更新)\s*$/i;
-const STATUS_RE = /^(咋样了?|怎么样了?|好了吗|好了没有?|好了么|好没好|进度(呢|如何|怎么样)?|还没好吗?|还要多久|要多久|多久|完成了吗|完成了没|弄好了吗|弄好了没|搞定了吗|搞定了没|搞定没|还在弄吗|到哪了|到哪一步了|在吗|在不在|还在线吗|在线吗|人呢|还在吗|有在吗|你还在吗|人还在吗)[\s啊呀呢吧嘛哈～~。.!！?？…]*$/;
 
 export async function handleCredentialTurn({ task, config, botRoot = process.cwd(), appendLog = () => {} }) {
   const { from_user_id, message_text, context_token } = task;
@@ -449,7 +448,7 @@ export async function handleSystemCommandTurn({
   appendLog = () => {},
 }) {
   const { from_user_id, message_text, context_token } = task;
-  if (UPGRADE_RE.test(message_text)) {
+  if (UPGRADE_COMMAND.test(message_text)) {
     const upgradeNotice = '⚙️ 微信里的一键升级已经关闭。需要更新时，请在服务器上更新代码后重启服务。';
     if (from_user_id && context_token) await sendWechatReply(from_user_id, context_token, upgradeNotice, config);
     console.log('[升级指令] 微信一键升级已关闭，已提示用户。');
@@ -514,7 +513,7 @@ export async function handleSystemCommandTurn({
   }
 
   const hasBackground = backgroundTasks.size > 0;
-  if ((hasBackground || coolingSeconds > 0) && STATUS_RE.test(message_text.trim())) {
+  if ((hasBackground || coolingSeconds > 0) && STATUS_QUESTION.test(message_text.trim())) {
     const userNickname = config.user_nickname || '主人';
     const botName = config.bot_name || '小助理';
     let statusReply;

@@ -25,9 +25,6 @@ export const getCodexExe = (env = process.env) => env?.CLAWBOT_CODEX_EXE || 'cod
 export const getCodexHome = (botRoot = process.cwd(), env = process.env) =>
   env?.CLAWBOT_CODEX_HOME || path.join(env?.HOME || botRoot, '.codex');
 
-export const CODEX_EXE = getCodexExe();
-export const CODEX_HOME_DIR = getCodexHome();
-
 export function codexWorkNote(botRoot = process.cwd()) {
   return `
 [干活提示]
@@ -38,8 +35,6 @@ export function codexWorkNote(botRoot = process.cwd()) {
 5. 主人让你做新东西，就这次新做一份；文件夹里已有的文件（可能是默认大脑刚做的）不能当成你这次做好的。只有主人要"再发一次"以前的东西，才发旧文件。
 `;
 }
-
-export const CODEX_WORK_NOTE = codexWorkNote();
 
 export const quotaPct = (w) => Math.round(Number(w?.used_percent) || 0);
 
