@@ -10,6 +10,13 @@ import {
   claudeSettingsConfig,
   listClaudeModels,
 } from './brains/claude.js';
+import {
+  GEMINI_MODEL_ERROR,
+  STANDARD_GEMINI_MODELS,
+  chosenGeminiModel,
+  geminiSettingsConfig,
+  listGeminiModels,
+} from './brains/gemini.js';
 
 export {
   CLAUDE_EFFORT_LEVELS,
@@ -18,6 +25,10 @@ export {
   chosenClaudeModel,
   claudeSettingsConfig,
   listClaudeModels,
+  STANDARD_GEMINI_MODELS,
+  chosenGeminiModel,
+  geminiSettingsConfig,
+  listGeminiModels,
 };
 
 export const MENU_TTL_MS = (Number(process.env.ROUTINE_MENU_TTL_SECONDS) || 300) * 1000;
@@ -76,7 +87,7 @@ export function parseMenuNumber(text) {
   return null;
 }
 
-export const MENU_KINDS = ['brain', 'model', 'gpt_model', 'effort', 'claude_model', 'claude_effort'];
+export const MENU_KINDS = ['brain', 'model', 'gpt_model', 'effort', 'claude_model', 'claude_effort', 'gemini_model'];
 
 export function activeMenu(brain, now = Date.now()) {
   const m = brain?.menu;
@@ -105,6 +116,7 @@ export function brainMenuText({
   codexEnabled = false,
   codexNote = '',
   claudeNote = '',
+  geminiNote = '',
   modelName = '',
 } = {}) {
   const brains = Array.isArray(allowed) && allowed.length > 0
@@ -119,6 +131,7 @@ export function brainMenuText({
     if (brainId === 'agy') return `Antigravity（模型：${modelName || '账号默认'}）`;
     if (brainId === 'codex') return `GPT（${codexNote || '已开启'}）`;
     if (brainId === 'claude') return `Claude（${claudeNote || '已开启'}）`;
+    if (brainId === 'gemini') return `Gemini（${geminiNote || '已开启'}）`;
     return `${brainId}（已开启）`;
   };
 
@@ -131,6 +144,7 @@ export function brainMenuText({
   const modelCommands = ['模型'];
   if (brains.includes('codex')) modelCommands.push('GPT 模型');
   if (brains.includes('claude')) modelCommands.push('Claude 模型');
+  if (brains.includes('gemini')) modelCommands.push('Gemini 模型');
   const hasEffort = brains.includes('codex') || brains.includes('claude');
 
   if (brains.length === 1) {
@@ -334,4 +348,27 @@ export function claudeEffortMenuText({ levels = CLAUDE_EFFORT_LEVELS, chosen = n
 
 export function isClaudeModelError(text) {
   return CLAUDE_MODEL_ERROR.test(String(text || ''));
+}
+
+export const geminiModelMenuItems = (models) => [
+  ...models.map((m) => ({ id: m.id, name: m.name })),
+  { reset: true, name: '恢复默认' },
+];
+
+export function geminiModelMenuText({ models, chosen = null, def = null }) {
+  const lines = ['Gemini 能用的模型：'];
+  const defaultIdx = chosen || !def ? -1 : models.findIndex((m) => m.id === def.id);
+  models.forEach((m, i) => {
+    const mark = chosen ? (m.id === chosen.id ? ' 👈 正在用' : '') : i === defaultIdx ? ' 👈 正在用（默认）' : '';
+    lines.push(`${i + 1}. ${m.name}${mark}`);
+  });
+  const resetMark = !chosen && defaultIdx < 0 ? ' 👈 正在用' : '';
+  lines.push(`${models.length + 1}. 恢复默认（跟着 Gemini 自己的默认走${def ? `：${def.name}` : ''}）${resetMark}`);
+  if (chosen && !models.some((m) => m.id === chosen.id)) lines.push(`（现在选的「${chosen.name}」不在这个列表里了，换一个或恢复默认吧）`);
+  lines.push(`回序号切换，比如回「${Math.min(3, models.length + 1)}」（${TTL_TEXT}内有效）。`);
+  return lines.join('\n');
+}
+
+export function isGeminiModelError(text) {
+  return GEMINI_MODEL_ERROR.test(String(text || ''));
 }

@@ -39,6 +39,10 @@ import {
   claudeModelMenuItems,
   claudeModelMenuText,
   claudeEffortMenuText,
+  listGeminiModels,
+  chosenGeminiModel,
+  geminiModelMenuItems,
+  geminiModelMenuText,
 } from '../brain_menu.js';
 import { readAgyUsage, readCodexLimits, quotaReportText } from '../quota.js';
 import {
@@ -58,6 +62,7 @@ import {
   codexActiveCount,
 } from '../brains/codex.js';
 import { readClaudeQuota } from '../brains/claude.js';
+import { readGeminiQuota } from '../brains/gemini.js';
 
 export { bjWhen };
 export const BRAIN_LABELS = Object.freeze({
@@ -160,6 +165,7 @@ export function parseBrainCommand(text) {
     if (/^(模型|查模型|看模型|切模型|换模型|有哪些模型)$/.test(c)) return { kind: 'model_menu' };
     if (/^(查|看|切|换)?\s*(gpt|codex)\s*的?\s*模型$|^(gpt|codex)\s*有哪些模型$/i.test(c)) return { kind: 'gpt_model_menu' };
     if (/^(查|看|切|换)?\s*claude\s*的?\s*模型$|^claude\s*有哪些模型$/i.test(c)) return { kind: 'claude_model_menu' };
+    if (/^(查|看|切|换)?\s*gemini\s*的?\s*模型$|^gemini\s*有哪些模型$/i.test(c)) return { kind: 'gemini_model_menu' };
     if (/^(查|看|切|换)?\s*(agy|antigravity)\s*的?\s*模型$|^(agy|antigravity)\s*有哪些模型$/i.test(c)) return { kind: 'agy_model_menu' };
     if (/^(查|看|切|换|改)?\s*claude\s*的?\s*(推理(强度)?|思考强度)$/i.test(c)) return { kind: 'claude_effort_menu' };
     if (/^(查|看|切|换|改)?\s*(gpt|codex)\s*的?\s*(推理(强度)?|思考强度)$/i.test(c)) return { kind: 'gpt_effort_menu' };
@@ -171,18 +177,24 @@ export function parseBrainCommand(text) {
     if (/^(((切到|切换到|换成|改用)\s*claude|(用|换|调用|切|切换|开)\s*claude)(\s*(模式|回答))?|claude\s*模式)$/i.test(c)) {
       return { kind: 'switch', brain: 'claude' };
     }
+    if (/^(((切到|切换到|换成|改用)\s*gemini|(用|换|调用|切|切换|开)\s*gemini)(\s*(模式|回答))?|gemini\s*模式)$/i.test(c)) {
+      return { kind: 'switch', brain: 'gemini' };
+    }
     if (/^(((切到|切换到|换成|改用)\s*(agy|antigravity)|(用|换|调用|切|切换|开)\s*(agy|antigravity))(\s*(模式|回答))?|(agy|antigravity)\s*模式)$/i.test(c)) {
       return { kind: 'switch', brain: 'agy' };
     }
-    if (/^(切回来|切回去|换回来|切回默认大脑|用默认大脑|退出\s*(gpt|codex|claude)(\s*模式)?)$/i.test(c)) {
+    if (/^(切回来|切回去|换回来|切回默认大脑|用默认大脑|退出\s*(gpt|codex|claude|gemini)(\s*模式)?)$/i.test(c)) {
       return { kind: 'back_default' };
     }
-    if (/^(查(一下|下|看|询)?|看(一下|下)?)?\s*(我的?\s*)?((gpt|codex|claude|agy|antigravity|大脑|两边|两个大脑|三个大脑|各(个)?大脑|所有大脑)\s*的?\s*)?(额度|用量|余量|配额)(还剩多少|还有多少|剩多少|怎么样|多少|情况)?$/i.test(c)) {
+    if (/^(查(一下|下|看|询)?|看(一下|下)?)?\s*(我的?\s*)?((gpt|codex|claude|gemini|agy|antigravity|大脑|两边|两个大脑|三个大脑|四个大脑|各(个)?大脑|所有大脑)\s*的?\s*)?(额度|用量|余量|配额)(还剩多少|还有多少|剩多少|怎么样|多少|情况)?$/i.test(c)) {
       return { kind: 'quota' };
     }
 
     const claudeOnce = t.match(/^(?:(?:用|让|请|叫|调用)\s*claude\s*[，,:：]?\s*|claude\s*[:：，,]\s*)(\S[\s\S]*)$/i);
     if (claudeOnce) return { kind: 'once', brain: 'claude', prompt: claudeOnce[1].trim() };
+
+    const geminiOnce = t.match(/^(?:(?:用|让|请|叫|调用)\s*gemini(?:\s+[，,:：]?\s*|[，,:：]\s*|(?=[^\sA-Za-z0-9_-]))|gemini\s*[:：，,]\s*)(\S[\s\S]*)$/i);
+    if (geminiOnce) return { kind: 'once', brain: 'gemini', prompt: geminiOnce[1].trim() };
 
     const agyOnce = t.match(/^(?:(?:用|让|请|叫|调用)\s*(?:agy|antigravity)\s*[，,:：]?\s*|(?:agy|antigravity)\s*[:：，,]\s*)(\S[\s\S]*)$/i);
     if (agyOnce) return { kind: 'once', brain: 'agy', prompt: agyOnce[1].trim() };
@@ -212,9 +224,12 @@ export function agyQuotaNotice(q, rawConfig = {}) {
   const when = q?.resetsAt ? bjWhen(q.resetsAt / 1000) : '';
   const codexEnabled = isBrainAllowed('codex', rawConfig);
   const claudeEnabled = isBrainAllowed('claude', rawConfig);
+  const geminiEnabled = isBrainAllowed('gemini', rawConfig);
   const alt = codexEnabled
     ? '急的话说「切到 GPT」先用 GPT；'
-    : (claudeEnabled ? '急的话说「切到 claude」先用 Claude；' : '');
+    : (claudeEnabled
+      ? '急的话说「切到 claude」先用 Claude；'
+      : (geminiEnabled ? '急的话说「切到 gemini」先用 Gemini；' : ''));
   return `默认大脑（Antigravity）的额度用完了${when ? `，大约${when} 恢复` : '，要过一阵才能恢复'}。${alt}发「额度」可以看还剩多少。`;
 }
 
@@ -251,14 +266,16 @@ export async function quotaCommandReply(st, rawConfig = {}, { botRoot = process.
   const agyEnabled = isBrainAllowed('agy', rawConfig);
   const codexEnabled = isBrainAllowed('codex', rawConfig);
   const claudeEnabled = isBrainAllowed('claude', rawConfig);
+  const geminiEnabled = isBrainAllowed('gemini', rawConfig);
   const codexExe = getCodexExe(env);
   const codexHome = getCodexHome(botRoot, env);
   const agyExe = env?.CLAWBOT_AGY_EXE || 'agy';
 
-  const [agy, codex, claude] = await Promise.all([
+  const [agy, codex, claude, gemini] = await Promise.all([
     agyEnabled ? readAgyUsage({ exe: agyExe, cwd: botRoot, env }) : null,
     codexEnabled ? readCodexLimits({ exe: codexExe, cwd: botRoot, env: { ...env, CODEX_HOME: codexHome } }) : null,
     claudeEnabled ? readClaudeQuota({ botRoot, env }) : null,
+    geminiEnabled ? readGeminiQuota({ botRoot, env }) : null,
   ]);
 
   let agyHit = null;
@@ -279,6 +296,8 @@ export async function quotaCommandReply(st, rawConfig = {}, { botRoot = process.
     codexRecorded,
     claude,
     claudeEnabled,
+    gemini,
+    geminiEnabled,
     agyHit,
     defaultBrain: defBrain,
     mode: activeMode,
@@ -294,6 +313,7 @@ export async function brainCommandReply(cmd, pick, rawConfig = {}, { botRoot = p
   const agyEnabled = isBrainAllowed('agy', rawConfig);
   const codexEnabled = isBrainAllowed('codex', rawConfig);
   const claudeEnabled = isBrainAllowed('claude', rawConfig);
+  const geminiEnabled = isBrainAllowed('gemini', rawConfig);
   const rawMode = typeof st.mode === 'string' ? st.mode.trim().toLowerCase() : '';
   const activeBrain = rawMode && isBrainAllowed(rawMode, rawConfig) ? rawMode : defBrain;
 
@@ -302,6 +322,7 @@ export async function brainCommandReply(cmd, pick, rawConfig = {}, { botRoot = p
   const gptEffort = chosenEffort(st);
   const claudeChosen = chosenClaudeModel(st);
   const claudeEffort = chosenClaudeEffort(st);
+  const geminiChosen = chosenGeminiModel(st);
   const defaultName = accountDefaultModel(env?.HOME);
   const codexHome = getCodexHome(botRoot, env);
   const codexExe = getCodexExe(env);
@@ -343,6 +364,16 @@ export async function brainCommandReply(cmd, pick, rawConfig = {}, { botRoot = p
     return '好，接下来用 Claude 回答（说「切回来」换回）。';
   };
 
+  const toGemini = () => {
+    if (!geminiEnabled) return NO_GEMINI_MESSAGE;
+    writeStateAt('brain', { mode: 'gemini', changed_at: now, last_used_at: now }, botRoot);
+    console.log('[切换大脑] Gemini');
+    if (defBrain === 'gemini') {
+      return `好，换回来了，接下来用默认的大脑（Gemini）回答${geminiChosen ? `（模型：${geminiChosen.name}）` : ''}。`;
+    }
+    return '好，接下来用 Gemini 回答（说「切回来」换回）。';
+  };
+
   const toAgy = () => {
     if (!agyEnabled) return NO_AGY_MESSAGE;
     writeStateAt('brain', { mode: 'agy', changed_at: now }, botRoot);
@@ -356,17 +387,39 @@ export async function brainCommandReply(cmd, pick, rawConfig = {}, { botRoot = p
   const switchToBrain = (brainId) => {
     if (brainId === 'codex') return toCodex();
     if (brainId === 'claude') return toClaude();
+    if (brainId === 'gemini') return toGemini();
     if (brainId === 'agy') return toAgy();
     return `不认识大脑「${brainId}」。`;
   };
 
   const usingCodex = activeBrain === 'codex';
   const usingClaude = activeBrain === 'claude';
-  const leftOtherForAgy = usingCodex ? '也从 GPT 切回了 Antigravity。' : (usingClaude ? '也从 Claude 切到了 Antigravity。' : '');
+  const usingGemini = activeBrain === 'gemini';
+  const leftOtherForAgy = usingCodex
+    ? '也从 GPT 切回了 Antigravity。'
+    : (usingClaude ? '也从 Claude 切到了 Antigravity。' : (usingGemini ? '也从 Gemini 切到了 Antigravity。' : ''));
   const joinedCodex = usingCodex ? '' : '也切到了 GPT。';
   const joinedClaude = usingClaude ? '' : '也切到了 Claude。';
+  const joinedGemini = usingGemini ? '' : '也切到了 Gemini。';
 
   if (pick?.menu.kind === 'brain') return switchToBrain(pick.item.brain);
+
+  if (pick?.menu.kind === 'gemini_model') {
+    if (!geminiEnabled) return NO_GEMINI_MESSAGE;
+    const item = pick.item;
+    writeStateAt('brain', {
+      mode: 'gemini',
+      changed_at: now,
+      last_used_at: now,
+      gemini_model: item.reset ? null : item.id,
+      gemini_model_name: item.reset ? null : item.name,
+    }, botRoot);
+    console.log(`[切换 Gemini 模型] ${item.reset ? '恢复默认' : item.id}`);
+    const what = item.reset
+      ? `已恢复 Gemini 的默认模型${pick.menu.default_name ? `（${pick.menu.default_name}）` : ''}`
+      : `已切换到 ${pick.n}. ${item.name}`;
+    return `${what}，下一条消息生效。${joinedGemini}`;
+  }
 
   if (pick?.menu.kind === 'claude_effort' || pick?.menu.kind === 'claude_model') {
     if (!claudeEnabled) return NO_CLAUDE_MESSAGE;
@@ -451,8 +504,13 @@ export async function brainCommandReply(cmd, pick, rawConfig = {}, { botRoot = p
       claude_model: null,
       claude_model_name: null,
       claude_effort: null,
+      gemini_model: null,
+      gemini_model_name: null,
     }, botRoot);
     console.log('[切换大脑] 大脑和模型都恢复默认');
+    if (defBrain === 'gemini') {
+      return '好，大脑和模型都恢复默认了：接下来用 Gemini 默认模型回答。';
+    }
     if (defBrain === 'claude') {
       return '好，大脑和模型都恢复默认了：接下来用 Claude 默认模型回答。';
     }
@@ -461,7 +519,8 @@ export async function brainCommandReply(cmd, pick, rawConfig = {}, { botRoot = p
     }
     const gptToo = gptChosen || gptEffort ? 'GPT 的模型和推理强度也恢复默认了。' : '';
     const claudeToo = claudeChosen || claudeEffort ? 'Claude 的模型和推理强度也恢复默认了。' : '';
-    return `好，大脑和模型都恢复默认了：接下来用 Antigravity、账号设置里的模型${defaultName ? `（${defaultName}）` : ''}回答。${gptToo}${claudeToo}`;
+    const geminiToo = geminiChosen ? 'Gemini 的模型也恢复默认了。' : '';
+    return `好，大脑和模型都恢复默认了：接下来用 Antigravity、账号设置里的模型${defaultName ? `（${defaultName}）` : ''}回答。${gptToo}${claudeToo}${geminiToo}`;
   }
 
   if (cmd.kind === 'quota') return quotaCommandReply(st, rawConfig, { botRoot, env });
@@ -490,6 +549,12 @@ export async function brainCommandReply(cmd, pick, rawConfig = {}, { botRoot = p
         eff ? `推理：${effortName(eff)}${claudeEffort ? '' : '，默认'}` : '',
       ].filter(Boolean).join('；');
     }
+    let geminiNote = '';
+    if (geminiEnabled) {
+      const cat = await listGeminiModels({ botRoot, env });
+      const def = cat.defaultModel;
+      geminiNote = `模型：${geminiChosen ? geminiChosen.name : def ? `${def.name}，默认` : '默认'}`;
+    }
     console.log('[大脑菜单] 已发');
     return brainMenuText({
       mode: activeBrain,
@@ -498,8 +563,28 @@ export async function brainCommandReply(cmd, pick, rawConfig = {}, { botRoot = p
       codexEnabled,
       codexNote,
       claudeNote,
+      geminiNote,
       modelName,
     });
+  }
+
+  const wantsGeminiMenu = cmd.kind === 'gemini_model_menu'
+    || (cmd.kind === 'model_menu' && activeBrain === 'gemini');
+
+  if (wantsGeminiMenu) {
+    if (!geminiEnabled) return NO_GEMINI_MESSAGE;
+    const cat = await listGeminiModels({ botRoot, env });
+    const def = cat.defaultModel;
+    writeStateAt('brain', {
+      menu: {
+        kind: 'gemini_model',
+        at: now,
+        items: geminiModelMenuItems(cat.models),
+        default_name: def?.name || '',
+      },
+    }, botRoot);
+    console.log(`[Gemini 模型菜单] 已发：${cat.models.length} 个`);
+    return geminiModelMenuText({ models: cat.models, chosen: geminiChosen, def });
   }
 
   const wantsClaudeMenu = cmd.kind === 'claude_model_menu'

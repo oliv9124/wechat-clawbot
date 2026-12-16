@@ -94,6 +94,8 @@ export function quotaReportText({
   codexRecorded = '',
   claude = null,
   claudeEnabled = false,
+  gemini = null,
+  geminiEnabled = false,
   agyHit = null,
   defaultBrain = 'agy',
   mode = 'agy',
@@ -153,11 +155,26 @@ export function quotaReportText({
     }
   }
 
+  if (geminiEnabled) {
+    const geminiHeader = defaultBrain === 'gemini' ? '【默认大脑 Gemini】' : '【Gemini】';
+    if (gemini?.hit_at && (!gemini.resets_at || gemini.resets_at > now) && (now - gemini.hit_at < 86_400_000)) {
+      const hitWhen = when(sec(gemini.hit_at));
+      const resetPart = gemini.resets_at && gemini.resets_at > now ? `，大约 ${when(sec(gemini.resets_at))} 恢复` : '';
+      lines.push(`${geminiHeader}${hitWhen ? `${hitWhen} ` : ''}触发过用量限制${resetPart}${gemini.detail ? `（${gemini.detail}）` : ''}`);
+    } else if (gemini && gemini.available === false) {
+      lines.push(`${geminiHeader}这会儿不可用（${gemini.why || '未安装 gemini 命令'}）`);
+    } else {
+      lines.push(`${geminiHeader}已开启（按账号订阅或 API 额度计费，当前无受限记录）`);
+    }
+  }
+
   const normalizedMode = typeof mode === 'string' ? mode.trim().toLowerCase() : '';
   if (codexEnabled && normalizedMode === 'codex' && defaultBrain !== 'codex') {
     lines.push('现在用的是 GPT。');
   } else if (claudeEnabled && normalizedMode === 'claude' && defaultBrain !== 'claude') {
     lines.push('现在用的是 Claude。');
+  } else if (geminiEnabled && normalizedMode === 'gemini' && defaultBrain !== 'gemini') {
+    lines.push('现在用的是 Gemini。');
   } else if (agyEnabled && normalizedMode === 'agy' && defaultBrain !== 'agy') {
     lines.push('现在用的是 Antigravity。');
   } else {
