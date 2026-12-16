@@ -10,6 +10,14 @@ const DEFAULT_STARTER_DIR = path.join(DEFAULT_REPO_DIR, 'bots', 'starter-bot');
 export const MAX_CREDENTIAL_READ_BYTES = 65536;
 
 export const CREDENTIAL_SPECS = Object.freeze({
+  gemini: Object.freeze({
+    id: 'gemini',
+    label: 'Gemini CLI',
+    binary: 'gemini',
+    primary: '.gemini/oauth_creds.json',
+    companions: Object.freeze(['.gemini/settings.json']),
+    processMatchers: Object.freeze(['gemini']),
+  }),
   agy: Object.freeze({
     id: 'agy',
     label: 'Antigravity CLI',
