@@ -3,12 +3,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   sendWechatReply,
+  sendWechatTyping,
   uploadAndSendWechatImage,
   uploadAndSendWechatFile,
   uploadAndSendWechatVideo,
   loadConfig,
   loadRuntimeState,
   saveRuntimeState,
+  describeText,
   describePath,
   writeJsonAtomic,
 } from '../wechat_reply.js';
@@ -29,11 +31,21 @@ export const agentLoginNotice = (botName) => `${botName}这会儿连不上智能
 
 export const durationLabel = (ms) => (ms >= 60000 ? `${Math.round(ms / 60000)} 分钟` : `${Math.round(ms / 1000)} 秒`);
 
+export function bjWhen(sec) {
+  const ms = Number(sec) * 1000;
+  if (!Number.isFinite(ms) || ms <= 0) return '';
+  const d = new Date(ms + 8 * 3600_000);
+  const t = new Date(Date.now() + 8 * 3600_000);
+  const hm = `${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}`;
+  const days = Math.round((Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()) - Date.UTC(t.getUTCFullYear(), t.getUTCMonth(), t.getUTCDate())) / 86400_000);
+  return days === 0 ? `今天 ${hm}` : days === 1 ? `明天 ${hm}` : `${d.getUTCMonth() + 1}月${d.getUTCDate()}日 ${hm}`;
+}
+
 export function timeoutNotice(userNickname, timeoutMs = Number(process.env.ROUTINE_AGENT_TIMEOUT_MS) || 60 * 60_000) {
   return `${userNickname}，这个任务做了 ${durationLabel(timeoutMs)}还没做完，按时间上限停掉了。停之前可能已经改了一部分文件、做了一部分事；要接着做，跟我说"接着做完"就行，也可以把任务拆小一点再发。`;
 }
 
-function readStateAt(name, botRoot = process.cwd()) {
+export function readStateAt(name, botRoot = process.cwd()) {
   if (path.resolve(botRoot) === path.resolve(process.cwd())) {
     return loadRuntimeState(name);
   }
@@ -46,7 +58,7 @@ function readStateAt(name, botRoot = process.cwd()) {
   }
 }
 
-function writeStateAt(name, updates, botRoot = process.cwd()) {
+export function writeStateAt(name, updates, botRoot = process.cwd()) {
   if (path.resolve(botRoot) === path.resolve(process.cwd())) {
     return saveRuntimeState(name, updates);
   }
@@ -54,6 +66,26 @@ function writeStateAt(name, updates, botRoot = process.cwd()) {
   const next = { ...readStateAt(name, botRoot), ...updates };
   writeJsonAtomic(p, next);
   return next;
+}
+
+export function isExecutableOnPath(exe, env = process.env) {
+  if (!exe) return false;
+  if (exe.includes('/') || exe.includes(path.sep)) {
+    try {
+      fs.accessSync(exe, fs.constants.X_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  const dirs = String(env?.PATH || process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  for (const dir of dirs) {
+    try {
+      fs.accessSync(path.join(dir, exe), fs.constants.X_OK);
+      return true;
+    } catch {}
+  }
+  return false;
 }
 
 export class PushRateLimiter {
@@ -502,4 +534,132 @@ export function createDeliverer({ botRoot = process.cwd(), pushRateLimiter = new
 
 export async function deliverResultToWechat(toUserId, contextToken, textReply, rawAgentReply, isAsyncCallback = false, userText = '', opts = {}) {
   return createDeliverer(opts)(toUserId, contextToken, textReply, rawAgentReply, isAsyncCallback, userText);
+}
+
+export async function deliverFastTurnResult({
+  raceResult,
+  brainLabel,
+  fromUserId,
+  contextToken,
+  messageText,
+  config,
+  deliver,
+  rememberConversation,
+  formatSyncError,
+}) {
+  let plainReply = '';
+  let rawReply = '';
+  if (raceResult.err) {
+    console.error('[runAgent 异常]:', raceResult.err.message);
+    plainReply = formatSyncError(raceResult.err);
+  } else {
+    rawReply = raceResult.res.reply;
+    plainReply = rawReply;
+    rememberConversation(raceResult.res);
+  }
+  if (!plainReply || !plainReply.trim()) plainReply = '收到你的消息了，正在处理中。';
+  if (raceResult.res?.resumeFailed) plainReply = `${plainReply}\n\n${CONVERSATION_LOST_NOTICE}`;
+  plainReply = withReplyTags(raceResult.res?.tags || raceResult.err?.tags, plainReply);
+  if (raceResult.res?.notice) plainReply = `${plainReply.trimEnd()}\n\n${raceResult.res.notice}`;
+  console.log(`[${brainLabel} 回复]: ${describeText(plainReply)}`);
+  if (fromUserId && contextToken) {
+    await deliver(fromUserId, contextToken, plainReply, rawReply, false, messageText);
+    await sendWechatTyping(fromUserId, contextToken, 2, config);
+  }
+}
+
+export async function runBackgroundTurnDelivery({
+  agentPromise,
+  fromUserId,
+  contextToken,
+  messageText,
+  userNickname,
+  botName,
+  taskLabel,
+  startedAt,
+  replyTagsFile,
+  config,
+  pushRateLimiter,
+  appendLog = () => {},
+  deliver,
+  rememberConversation,
+  formatBackgroundError,
+  onSettled = () => {},
+}) {
+  const handoverNotice = `${userNickname}，这个要多花点时间，${botName}在后台接着弄，好了马上发你～`;
+  if (fromUserId && contextToken) {
+    try {
+      await sendWechatReply(fromUserId, contextToken, handoverNotice, config);
+      await sendWechatTyping(fromUserId, contextToken, 2, config);
+      appendLog(`[后台接管预告]: ${handoverNotice}`);
+      console.log('✅ [已向微信下发后台接管预告 (第 1 条消息)]');
+    } catch (e) {
+      console.warn('[发送接管预告异常]:', e.message);
+    }
+  }
+
+  const progressPingMs = Number(process.env.ROUTINE_PROGRESS_PING_MS) || 15 * 60_000;
+  const progressPingMax = process.env.ROUTINE_PROGRESS_PING_MAX !== undefined ? Number(process.env.ROUTINE_PROGRESS_PING_MAX) : 3;
+  let pingsSent = 0;
+  const pingTimer = progressPingMax > 0 ? setInterval(async () => {
+    if (pingsSent >= progressPingMax) return clearInterval(pingTimer);
+    pingsSent++;
+    const minutes = Math.max(1, Math.round((Date.now() - startedAt) / 60000));
+    const text = withReplyTags(peekReplyTags(replyTagsFile), `${userNickname}，还在做，已经 ${minutes} 分钟了，好了马上发你～`);
+    try {
+      await pushRateLimiter.acquirePermission();
+      const latestConfig = loadConfig();
+      await sendWechatReply(
+        latestConfig.authorized_user_id || fromUserId,
+        contextToken || loadRuntimeState('forwarder').last_context_token,
+        text,
+        latestConfig
+      );
+      appendLog(`[后台进度]: ${text}`);
+      console.log(`⏳ [已报进度 ${pingsSent}/${progressPingMax}]: ${minutes} 分钟`);
+    } catch (e) {
+      console.warn('[后台进度没发出去，这个任务不再报进度]:', e.message);
+      clearInterval(pingTimer);
+    }
+  }, progressPingMs) : null;
+  const stopPings = () => { if (pingTimer) clearInterval(pingTimer); };
+  const withConversationNotice = (res, text) => (res?.resumeFailed ? `${text}\n\n${CONVERSATION_LOST_NOTICE}` : text);
+
+  const background = agentPromise
+    .then(async (agentRes) => {
+      stopPings();
+      try {
+        console.log(`\n🎉 [后台长任务执行成功]: ${taskLabel}`);
+        const rawReply = agentRes.reply;
+        rememberConversation(agentRes);
+        const latestConfig = loadConfig();
+        const toUser = latestConfig.authorized_user_id || fromUserId;
+        const targetToken = contextToken || loadRuntimeState('forwarder').last_context_token;
+        const headerPrefix = `🔔 【后台任务完成通知】\n${userNickname}，您交办的长任务已全部处理完成：\n\n`;
+        let finalReply = withReplyTags(agentRes.tags, headerPrefix + withConversationNotice(agentRes, rawReply));
+        if (agentRes.notice) finalReply = `${finalReply.trimEnd()}\n\n${agentRes.notice}`;
+        await deliver(toUser, targetToken, finalReply, rawReply, true, messageText);
+        console.log('✅ [后台长任务结果已成功推送至微信 (第 2 条消息)]\n');
+      } catch (postErr) {
+        console.error('[后台任务结果交付异常]:', postErr.message);
+      }
+    })
+    .catch(async (execErr) => {
+      stopPings();
+      try {
+        console.error(`❌ [后台长任务执行异常]: ${taskLabel}`, execErr.message);
+        const latestConfig = loadConfig();
+        const toUser = latestConfig.authorized_user_id || fromUserId;
+        const targetToken = contextToken || loadRuntimeState('forwarder').last_context_token;
+        const errorNotice = formatBackgroundError(execErr);
+        await deliver(toUser, targetToken, withReplyTags(execErr.tags, errorNotice), '', true, messageText);
+      } catch (postErr) {
+        console.error('[后台异常通知发送失败]:', postErr.message);
+      }
+    })
+    .finally(() => {
+      stopPings();
+      onSettled();
+    });
+  return { background };
 }
