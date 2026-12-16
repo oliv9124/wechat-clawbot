@@ -26,6 +26,14 @@ export const CREDENTIAL_SPECS = Object.freeze({
     companions: Object.freeze(['.codex/config.toml']),
     processMatchers: Object.freeze(['codex']),
   }),
+  claude: Object.freeze({
+    id: 'claude',
+    label: 'Claude Code CLI',
+    binary: 'claude',
+    primary: '.claude/.credentials.json',
+    companions: Object.freeze(['.claude/settings.json', '.claude/settings.local.json']),
+    processMatchers: Object.freeze(['claude']),
+  }),
 });
 
 const BOT_NAME_PATTERN = /^[A-Za-z0-9_-]+$/;

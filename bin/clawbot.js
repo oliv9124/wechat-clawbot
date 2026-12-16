@@ -16,6 +16,7 @@ import {
 } from '../core/auth_admin.js';
 
 function printUsage(stream = process.stdout) {
+  const brainChoices = `${Object.keys(CREDENTIAL_SPECS).join('|')}|all`;
   stream.write(
     [
       'Usage: clawbot <command> [options]',
@@ -26,8 +27,8 @@ function printUsage(stream = process.stdout) {
       '  status [--json]',
       '  doctor [--json]',
       '  auth list [--json]',
-      '  auth sync [--brain agy|codex|all] [--bot <name>|--all] [--from <dir>] [--json]',
-      '  auth logout [--brain agy|codex|all] [--bot <name>|--all] [--include-root] [--json]',
+      `  auth sync [--brain ${brainChoices}] [--bot <name>|--all] [--from <dir>] [--json]`,
+      `  auth logout [--brain ${brainChoices}] [--bot <name>|--all] [--include-root] [--json]`,
       '  login [bot]',
       '  start [bot]',
       '',
