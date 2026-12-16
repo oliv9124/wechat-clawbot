@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { MEMORY_MAX_CHARS, TOPIC_MAX_CHARS } from '../memory_config.js';
 import { agyAdapter, agyActiveCount } from './agy.js';
+import { claudeAdapter, claudeActiveCount } from './claude.js';
 import {
   codexAdapter,
   codexActiveCount,
@@ -24,11 +25,15 @@ import {
   loadBotMemory,
 } from '../routine/memory_loader.js';
 
-export { agyAdapter, codexAdapter, codexRotationReason };
+export { agyAdapter, codexAdapter, claudeAdapter, codexRotationReason };
+
+export const NO_CLAUDE_MESSAGE = '这个号没开 Claude 大脑，要用的话请管理员开一下。';
+export const NO_AGY_MESSAGE = '这个号没开 Antigravity 大脑，要用的话请管理员开一下。';
 
 export const BRAIN_ADAPTERS = Object.freeze({
   agy: agyAdapter,
   codex: codexAdapter,
+  claude: claudeAdapter,
 });
 
 export function getBrainAdapter(id) {
@@ -41,25 +46,35 @@ export function listBrainAdapters(rawConfig = {}) {
 }
 
 export function totalActiveBrains() {
-  return agyActiveCount() + codexActiveCount();
+  return agyActiveCount() + codexActiveCount() + claudeActiveCount();
+}
+
+export function blockedBrainMessage(brainId) {
+  if (brainId === 'codex') return NO_CODEX_MESSAGE;
+  if (brainId === 'claude') return NO_CLAUDE_MESSAGE;
+  if (brainId === 'agy') return NO_AGY_MESSAGE;
+  return `这个号没开 ${brainId} 大脑，要用的话请管理员开一下。`;
 }
 
 export function resolveTurnBrain({ task = null, messageText = '', rawConfig = {}, brainState = {} } = {}) {
   const text = messageText || task?.message_text || '';
   const parts = Array.isArray(task?.parts) && task.parts.length ? task.parts : [text];
-  const onceCodex = parts.some((p) => parseBrainCommand(p)?.kind === 'once');
-  if (onceCodex) {
-    if (!isBrainAllowed('codex', rawConfig)) {
+  const onceCmd = parts.map((p) => parseBrainCommand(p)).find((cmd) => cmd?.kind === 'once');
+  if (onceCmd) {
+    const rawTarget = onceCmd.brain || 'codex';
+    const targetId = rawTarget === 'default' ? defaultBrainId(rawConfig) : rawTarget;
+    if (!isBrainAllowed(targetId, rawConfig)) {
       return {
-        brainId: 'codex',
+        brainId: targetId,
         adapter: null,
         oneShot: true,
-        blockedReply: NO_CODEX_MESSAGE,
+        blockedReply: blockedBrainMessage(targetId),
       };
     }
+    const adapter = getBrainAdapter(targetId) || agyAdapter;
     return {
-      brainId: 'codex',
-      adapter: codexAdapter,
+      brainId: adapter.id,
+      adapter,
       oneShot: true,
       blockedReply: null,
     };
@@ -74,7 +89,10 @@ export function resolveTurnBrain({ task = null, messageText = '', rawConfig = {}
     };
   }
   const fallbackId = defaultBrainId(rawConfig);
-  const adapter = getBrainAdapter(fallbackId) || agyAdapter;
+  const adapter = (isBrainAllowed(fallbackId, rawConfig) && getBrainAdapter(fallbackId))
+    || listBrainAdapters(rawConfig)[0]
+    || getBrainAdapter(fallbackId)
+    || agyAdapter;
   return {
     brainId: adapter.id,
     adapter,
@@ -91,35 +109,47 @@ export function selectTurnConversation({
   generation,
   botRoot = process.cwd(),
 }) {
-  const routineState = useMainConversation ? readStateAt('routine', botRoot) : {};
-  let currentConvId = useMainConversation ? routineState.conversation_id || null : null;
+  if (brainId === 'codex') {
+    const codexState = useMainConversation ? readStateAt('codex', botRoot) : {};
+    let currentConvId = useMainConversation ? codexState.conversation_id || null : null;
+    const useSide = !useMainConversation && sideConversation.epoch === sideEpoch
+      && sideConversation.generation === generation && !sideConversation.running;
+    if (!useMainConversation) {
+      if (useSide) sideConversation.running = true;
+      console.log('[会话占用] 主会话正被后台任务使用，本条消息开临时 GPT 会话处理。');
+    } else {
+      const codexRotate = codexRotationReason(codexState, currentConvId);
+      if (codexRotate) {
+        console.log(`[会话轮换] ${codexRotate}，这条消息开新的 GPT 会话（最近的聊天和长期记忆照常带上）。`);
+        currentConvId = null;
+      }
+    }
+    return { currentConvId, codexState, useSide };
+  }
+
+  const stateName = getBrainAdapter(brainId)?.stateName || 'routine';
+  const convState = useMainConversation ? readStateAt(stateName, botRoot) : {};
+  let currentConvId = useMainConversation ? convState.conversation_id || null : null;
   const useSide = !useMainConversation && sideConversation.epoch === sideEpoch
     && sideConversation.generation === generation && !sideConversation.running;
   if (!useMainConversation) {
     if (useSide) {
-      currentConvId = sideConversation.id;
+      const sameSideBrain = !sideConversation.brain || sideConversation.brain === brainId;
+      currentConvId = sameSideBrain ? sideConversation.id : null;
+      sideConversation.brain = brainId;
       sideConversation.running = true;
     }
     console.log(currentConvId
       ? '[会话占用] 主会话正被后台任务使用，本条消息接着用这段时间的临时会话。'
       : '[会话占用] 主会话正被后台任务使用，本条消息开临时会话处理（这段时间后面的消息接着用它）。');
-  }
-  const rotateReason = useMainConversation && brainId !== 'codex' ? conversationRotationReason(routineState, currentConvId) : null;
-  if (rotateReason) {
-    console.log(`[会话轮换] ${rotateReason}，这条消息开新会话（最近的聊天和长期记忆照常带上）。`);
-    currentConvId = null;
-  }
-  let codexState = {};
-  if (brainId === 'codex') {
-    codexState = useMainConversation ? readStateAt('codex', botRoot) : {};
-    currentConvId = useMainConversation ? codexState.conversation_id || null : null;
-    const codexRotate = codexRotationReason(codexState, currentConvId);
-    if (codexRotate) {
-      console.log(`[会话轮换] ${codexRotate}，这条消息开新的 GPT 会话（最近的聊天和长期记忆照常带上）。`);
+  } else {
+    const rotateReason = conversationRotationReason(convState, currentConvId);
+    if (rotateReason) {
+      console.log(`[会话轮换] ${rotateReason}，这条消息开新会话（最近的聊天和长期记忆照常带上）。`);
       currentConvId = null;
     }
   }
-  return { currentConvId, codexState, useSide };
+  return { currentConvId, codexState: {}, useSide };
 }
 
 export function saveTurnConversation(res, {
@@ -143,9 +173,13 @@ export function saveTurnConversation(res, {
   }
   if (Number.isFinite(res.contextTokens)) patch.conversation_tokens = res.contextTokens;
   if (res.brain === 'codex') Object.assign(patch, { memory_hash: memoryHash, last_used_at: Date.now() });
+  if (res.brain === 'claude') Object.assign(patch, { last_used_at: Date.now() });
   if (!Object.keys(patch).length) return;
   writeStateAt(getBrainAdapter(res.brain)?.stateName || 'routine', patch, botRoot);
-  if (patch.conversation_id) console.log(`[已持久化${res.brain === 'codex' ? ' GPT' : ''}会话记忆 ID]: ${res.conversationId}`);
+  if (patch.conversation_id) {
+    const label = res.brain === 'codex' ? ' GPT' : res.brain === 'claude' ? ' Claude' : '';
+    console.log(`[已持久化${label}会话记忆 ID]: ${res.conversationId}`);
+  }
 }
 
 export function buildTurnPrompts({
