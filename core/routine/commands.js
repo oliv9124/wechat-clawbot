@@ -60,9 +60,17 @@ import {
 import { readClaudeQuota } from '../brains/claude.js';
 
 export { bjWhen };
-export const NO_CODEX_MESSAGE = '这个号没开 GPT 大脑，要用的话请管理员开一下。';
-export const NO_CLAUDE_MESSAGE = '这个号没开 Claude 大脑，要用的话请管理员开一下。';
-export const NO_AGY_MESSAGE = '这个号没开 Antigravity 大脑，要用的话请管理员开一下。';
+export const BRAIN_LABELS = Object.freeze({
+  agy: 'Antigravity',
+  codex: 'GPT',
+  claude: 'Claude',
+  gemini: 'Gemini',
+});
+export const noBrainMessage = (label) => `这个号没开 ${BRAIN_LABELS[label] || label} 大脑，要用的话请管理员开一下。`;
+export const NO_CODEX_MESSAGE = noBrainMessage('GPT');
+export const NO_CLAUDE_MESSAGE = noBrainMessage('Claude');
+export const NO_AGY_MESSAGE = noBrainMessage('Antigravity');
+export const NO_GEMINI_MESSAGE = noBrainMessage('Gemini');
 
 export function readRawBotConfig(botRoot = process.cwd()) {
   const sameCwd = path.resolve(botRoot) === path.resolve(process.cwd());

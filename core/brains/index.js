@@ -10,8 +10,13 @@ import {
   codexSkillsIndex,
   quotaPct,
 } from './codex.js';
+import { geminiAdapter, geminiActiveCount } from './gemini.js';
 import {
+  NO_AGY_MESSAGE,
+  NO_CLAUDE_MESSAGE,
   NO_CODEX_MESSAGE,
+  NO_GEMINI_MESSAGE,
+  noBrainMessage,
   defaultBrainId,
   allowedBrains,
   isBrainAllowed,
@@ -25,16 +30,31 @@ import {
   loadBotMemory,
 } from '../routine/memory_loader.js';
 
-export { agyAdapter, codexAdapter, claudeAdapter, codexRotationReason };
-
-export const NO_CLAUDE_MESSAGE = '这个号没开 Claude 大脑，要用的话请管理员开一下。';
-export const NO_AGY_MESSAGE = '这个号没开 Antigravity 大脑，要用的话请管理员开一下。';
+export {
+  agyAdapter,
+  codexAdapter,
+  claudeAdapter,
+  geminiAdapter,
+  codexRotationReason,
+  NO_AGY_MESSAGE,
+  NO_CLAUDE_MESSAGE,
+  NO_CODEX_MESSAGE,
+  NO_GEMINI_MESSAGE,
+};
 
 export const BRAIN_ADAPTERS = Object.freeze({
   agy: agyAdapter,
   codex: codexAdapter,
   claude: claudeAdapter,
+  gemini: geminiAdapter,
 });
+
+const ACTIVE_COUNTERS = Object.freeze([
+  agyActiveCount,
+  codexActiveCount,
+  claudeActiveCount,
+  geminiActiveCount,
+]);
 
 export function getBrainAdapter(id) {
   const key = String(id || '').trim().toLowerCase();
@@ -46,14 +66,13 @@ export function listBrainAdapters(rawConfig = {}) {
 }
 
 export function totalActiveBrains() {
-  return agyActiveCount() + codexActiveCount() + claudeActiveCount();
+  return ACTIVE_COUNTERS.reduce((sum, fn) => sum + fn(), 0);
 }
 
 export function blockedBrainMessage(brainId) {
-  if (brainId === 'codex') return NO_CODEX_MESSAGE;
-  if (brainId === 'claude') return NO_CLAUDE_MESSAGE;
-  if (brainId === 'agy') return NO_AGY_MESSAGE;
-  return `这个号没开 ${brainId} 大脑，要用的话请管理员开一下。`;
+  const key = String(brainId || '').trim().toLowerCase();
+  const adapter = getBrainAdapter(key);
+  return noBrainMessage(adapter?.label || brainId);
 }
 
 export function resolveTurnBrain({ task = null, messageText = '', rawConfig = {}, brainState = {} } = {}) {
@@ -109,6 +128,11 @@ export function selectTurnConversation({
   generation,
   botRoot = process.cwd(),
 }) {
+  const adapter = getBrainAdapter(brainId);
+  if (adapter?.stateless) {
+    return { currentConvId: null, codexState: {}, useSide: false };
+  }
+
   if (brainId === 'codex') {
     const codexState = useMainConversation ? readStateAt('codex', botRoot) : {};
     let currentConvId = useMainConversation ? codexState.conversation_id || null : null;
@@ -127,7 +151,7 @@ export function selectTurnConversation({
     return { currentConvId, codexState, useSide };
   }
 
-  const stateName = getBrainAdapter(brainId)?.stateName || 'routine';
+  const stateName = adapter?.stateName || 'routine';
   const convState = useMainConversation ? readStateAt(stateName, botRoot) : {};
   let currentConvId = useMainConversation ? convState.conversation_id || null : null;
   const useSide = !useMainConversation && sideConversation.epoch === sideEpoch
@@ -160,6 +184,8 @@ export function saveTurnConversation(res, {
   botRoot = process.cwd(),
 }) {
   if (!useMainConversation) return;
+  const adapter = getBrainAdapter(res.brain);
+  if (adapter?.stateless) return;
   if (!sameGeneration) {
     if (res.conversationId && res.conversationId !== currentConvId) {
       console.log('[会话已重置] 任务期间用户重置了会话，不再回写这次的会话 ID。');
@@ -172,12 +198,15 @@ export function saveTurnConversation(res, {
     Object.assign(patch, { conversation_id: res.conversationId, conversation_started_at: Date.now() });
   }
   if (Number.isFinite(res.contextTokens)) patch.conversation_tokens = res.contextTokens;
-  if (res.brain === 'codex') Object.assign(patch, { memory_hash: memoryHash, last_used_at: Date.now() });
-  if (res.brain === 'claude') Object.assign(patch, { last_used_at: Date.now() });
+  if (res.brain === 'codex') {
+    Object.assign(patch, { memory_hash: memoryHash, last_used_at: Date.now() });
+  } else if (res.brain !== 'agy' && (res.conversationId || currentConvId || Number.isFinite(res.contextTokens))) {
+    patch.last_used_at = Date.now();
+  }
   if (!Object.keys(patch).length) return;
-  writeStateAt(getBrainAdapter(res.brain)?.stateName || 'routine', patch, botRoot);
+  writeStateAt(adapter?.stateName || 'routine', patch, botRoot);
   if (patch.conversation_id) {
-    const label = res.brain === 'codex' ? ' GPT' : res.brain === 'claude' ? ' Claude' : '';
+    const label = adapter?.replyTag ? ` ${adapter.replyTag}` : '';
     console.log(`[已持久化${label}会话记忆 ID]: ${res.conversationId}`);
   }
 }
