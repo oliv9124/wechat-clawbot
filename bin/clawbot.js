@@ -11,6 +11,7 @@ import {
   logoutAuth,
   resolveAdminPaths,
   runDoctor,
+  setBotBrains,
   syncAuth,
 } from '../core/auth_admin.js';
 
@@ -21,10 +22,11 @@ function printUsage(stream = process.stdout) {
       '',
       'Commands:',
       '  bot add <name> [--port <n>] [--role admin|user] [--default-brain <id>] [--allow-brains <csv>] [--json]',
+      '  bot brains <name> [--enable <csv>] [--disable <csv>] [--set <csv>] [--default <id>] [--json]',
       '  status [--json]',
       '  doctor [--json]',
       '  auth list [--json]',
-      '  auth sync [--brain agy|codex|all] [--bot <name>|--all] [--from <dir>] [--force-all-roles] [--json]',
+      '  auth sync [--brain agy|codex|all] [--bot <name>|--all] [--from <dir>] [--json]',
       '  auth logout [--brain agy|codex|all] [--bot <name>|--all] [--include-root] [--json]',
       '  login [bot]',
       '  start [bot]',
@@ -36,8 +38,20 @@ function printUsage(stream = process.stdout) {
 function parseFlags(argv) {
   const positionals = [];
   const flags = {};
-  const booleanFlags = new Set(['json', 'all', 'force-all-roles', 'include-root', 'help', 'h']);
-  const valueFlags = new Set(['port', 'role', 'default-brain', 'allow-brains', 'brain', 'bot', 'from']);
+  const booleanFlags = new Set(['json', 'all', 'include-root', 'help', 'h']);
+  const valueFlags = new Set([
+    'port',
+    'role',
+    'default-brain',
+    'allow-brains',
+    'enable',
+    'disable',
+    'set',
+    'default',
+    'brain',
+    'bot',
+    'from',
+  ]);
 
   for (let i = 0; i < argv.length; i += 1) {
     const token = argv[i];
@@ -93,31 +107,58 @@ function resolveSingleBotTarget(paths, explicitBot) {
 function runBotCommand(args) {
   const { positionals, flags } = parseFlags(args);
   const sub = positionals[0];
-  if (sub !== 'add' || !positionals[1]) {
-    throw new Error('Usage: clawbot bot add <name> [--port <n>] [--role admin|user] [--default-brain <id>] [--allow-brains <csv>] [--json]');
-  }
-  const result = addBot({
-    name: positionals[1],
-    port: flags.port,
-    role: flags.role,
-    defaultBrain: flags['default-brain'],
-    allowBrains: flags['allow-brains'],
-  });
 
-  if (flags.json) {
-    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+  if (sub === 'add' && positionals[1]) {
+    const result = addBot({
+      name: positionals[1],
+      port: flags.port,
+      role: flags.role,
+      defaultBrain: flags['default-brain'],
+      allowBrains: flags['allow-brains'],
+    });
+
+    if (flags.json) {
+      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+      return 0;
+    }
+
+    const ownerTag = result.isOwnerBot ? ' (owner_bot)' : '';
+    process.stdout.write(
+      [
+        `${result.created ? 'Created' : 'Updated'} bots/${result.name} (port=${result.port}, role=${result.role}${ownerTag}, config=${result.configMode})`,
+        `  default_brain=${result.defaultBrain}  allowed_brains=${result.allowedBrains.join(',')}`,
+        `  Next: clawbot login ${result.name} && clawbot start ${result.name}`,
+      ].join('\n') + '\n',
+    );
     return 0;
   }
 
-  const ownerTag = result.isOwnerBot ? ' (owner_bot)' : '';
-  process.stdout.write(
-    [
-      `${result.created ? 'Created' : 'Updated'} bots/${result.name} (port=${result.port}, role=${result.role}${ownerTag}, config=${result.configMode})`,
-      `  default_brain=${result.defaultBrain}  allowed_brains=${result.allowedBrains.join(',')}`,
-      `  Next: clawbot login ${result.name} && clawbot start ${result.name}`,
-    ].join('\n') + '\n',
+  if (sub === 'brains' && positionals[1]) {
+    const result = setBotBrains({
+      name: positionals[1],
+      enable: flags.enable,
+      disable: flags.disable,
+      set: flags.set,
+      defaultBrain: flags.default,
+    });
+
+    if (flags.json) {
+      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+      return 0;
+    }
+
+    process.stdout.write(
+      [
+        `Updated brains for bots/${result.name} (role=${result.role}, config=${result.configMode})`,
+        `  default_brain=${result.defaultBrain}  allowed_brains=${result.allowedBrains.join(',')}`,
+      ].join('\n') + '\n',
+    );
+    return 0;
+  }
+
+  throw new Error(
+    'Usage: clawbot bot <add|brains> <name> [options]',
   );
-  return 0;
 }
 
 function runStatusCommand(args) {
@@ -158,6 +199,13 @@ function runDoctorCommand(args) {
   return report.ok ? 0 : 1;
 }
 
+function formatSlotSummary(brainId, slot) {
+  if (!slot?.present) {
+    return slot?.linkState === 'broken-link' ? `${brainId}=BROKEN_LINK` : `${brainId}=NONE`;
+  }
+  return `${brainId}=PRESENT(link=${slot.linkState},mode=${slot.modeOctal},size=${slot.size},sha256=${slot.fingerprint})`;
+}
+
 function runAuthCommand(args) {
   const { positionals, flags } = parseFlags(args);
   const sub = positionals[0];
@@ -168,17 +216,19 @@ function runAuthCommand(args) {
       process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
       return 0;
     }
+    const sharedParts = Object.keys(CREDENTIAL_SPECS).map((brainId) =>
+      formatSlotSummary(brainId, report.sharedStore.slots[brainId]?.primary),
+    );
+    process.stdout.write(`shared-store\t${report.sharedStore.path}\t${sharedParts.join('\t')}\n`);
     if (report.homes.length === 0) {
       process.stdout.write('No credential homes discovered.\n');
       return 0;
     }
     for (const home of report.homes) {
       const label = home.bot ? `${home.kind}:${home.bot}` : home.kind;
-      const slotParts = Object.keys(CREDENTIAL_SPECS).map((brainId) => {
-        const slot = home.slots[brainId]?.primary;
-        if (!slot?.present) return `${brainId}=NONE`;
-        return `${brainId}=PRESENT(mode=${slot.modeOctal},size=${slot.size},sha256=${slot.fingerprint})`;
-      });
+      const slotParts = Object.keys(CREDENTIAL_SPECS).map((brainId) =>
+        formatSlotSummary(brainId, home.slots[brainId]?.primary),
+      );
       process.stdout.write(`${label}\t${home.path}\t${slotParts.join('\t')}\n`);
     }
     return 0;
@@ -190,7 +240,6 @@ function runAuthCommand(args) {
       bot: flags.bot,
       all: Boolean(flags.all),
       fromHome: flags.from,
-      forceAllRoles: Boolean(flags['force-all-roles']),
     });
     if (flags.json) {
       process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);

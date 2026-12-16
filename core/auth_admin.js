@@ -79,6 +79,36 @@ function createPasswdLookup() {
   };
 }
 
+function parseGroupMap(groupPath = '/etc/group') {
+  const groups = new Map();
+  let raw = '';
+  try {
+    raw = fs.readFileSync(groupPath, 'utf8');
+  } catch {
+    return groups;
+  }
+  for (const line of raw.split('\n')) {
+    if (!line || line.startsWith('#')) continue;
+    const parts = line.split(':');
+    if (parts.length < 3) continue;
+    const gid = Number(parts[2]);
+    if (!Number.isInteger(gid)) continue;
+    groups.set(parts[0], {
+      name: parts[0],
+      gid,
+    });
+  }
+  return groups;
+}
+
+function createGroupLookup() {
+  let cached = null;
+  return (groupName) => {
+    if (!cached) cached = parseGroupMap();
+    return cached.get(groupName) || null;
+  };
+}
+
 export function resolveAdminPaths(overrides = {}) {
   const hasCustomRepo = Boolean(
     overrides.repoDir
@@ -121,6 +151,18 @@ export function resolveAdminPaths(overrides = {}) {
       || process.env.CLAWBOT_SYSTEMD_DIR
       || (hasCustomRepo ? path.join(repoDir, '.systemd') : '/etc/systemd/system'),
   );
+  const sharedAuthDir = path.resolve(
+    overrides.sharedAuthDir
+      || process.env.CLAWBOT_SHARED_AUTH_DIR
+      || (hasCustomRepo ? path.join(repoDir, '.shared-auth') : '/var/lib/clawbot/auth'),
+  );
+  const authGroup = String(overrides.authGroup || process.env.CLAWBOT_AUTH_GROUP || 'clawbot-auth').trim() || 'clawbot-auth';
+  const groupLookup = overrides.groupLookup ?? createGroupLookup();
+  const authGroupEntry = uid === 0 ? groupLookup(authGroup) : null;
+  const authGid = overrides.authGid !== undefined
+    ? overrides.authGid
+    : (authGroupEntry ? authGroupEntry.gid : null);
+
   const isContainer = Boolean(
     overrides.isContainer
       ?? (process.env.CLAWBOT_CONTAINER === '1' || (!hasCustomRepo && fs.existsSync('/.dockerenv'))),
@@ -137,12 +179,16 @@ export function resolveAdminPaths(overrides = {}) {
     homeBaseDir,
     systemHomeDir,
     systemdDir,
+    sharedAuthDir,
+    authGroup,
+    authGid,
     uid,
     isContainer,
     allowSharedUid,
     envPath: overrides.envPath ?? process.env.PATH ?? '',
     nodeVersion: overrides.nodeVersion ?? process.versions.node,
     userLookup: overrides.userLookup ?? createPasswdLookup(),
+    groupLookup,
     procScanner: overrides.procScanner ?? null,
   };
 }
@@ -166,6 +212,9 @@ function writeFileAtomic(targetPath, content, { mode = 0o600, uid = null, gid = 
   const parentDir = path.dirname(targetPath);
   if (!fs.existsSync(parentDir)) {
     fs.mkdirSync(parentDir, { recursive: true, mode: dirMode });
+    if (uid !== null && gid !== null) {
+      fs.chownSync(parentDir, uid, gid);
+    }
     try {
       fs.chmodSync(parentDir, dirMode);
     } catch {}
@@ -176,10 +225,10 @@ function writeFileAtomic(targetPath, content, { mode = 0o600, uid = null, gid = 
   );
   try {
     fs.writeFileSync(tmpPath, content);
-    fs.chmodSync(tmpPath, mode);
     if (uid !== null && gid !== null) {
       fs.chownSync(tmpPath, uid, gid);
     }
+    fs.chmodSync(tmpPath, mode);
     fs.renameSync(tmpPath, targetPath);
   } catch (err) {
     try {
@@ -246,6 +295,10 @@ function resolveCredentialBrains(brain = 'agy') {
   return [normalized];
 }
 
+function getCanonicalSlotPath(sharedAuthDir, brainId, relPath) {
+  return path.join(sharedAuthDir, brainId, path.basename(relPath));
+}
+
 function resolveTemplateSource(botsDir, fileName) {
   const localCandidate = path.join(botsDir, 'starter-bot', fileName);
   if (fs.existsSync(localCandidate)) return localCandidate;
@@ -265,11 +318,6 @@ function listConfiguredBotNames(botsDir) {
     .filter((entry) => (entry.isDirectory() || entry.isSymbolicLink()) && fs.existsSync(path.join(botsDir, entry.name, 'config.json')))
     .map((entry) => entry.name)
     .sort((a, b) => a.localeCompare(b));
-}
-
-function defaultAllowedBrainsForRole(role, defaultBrain) {
-  if (role === 'user') return [defaultBrain];
-  return defaultBrain === 'agy' ? ['agy', 'codex'] : [defaultBrain];
 }
 
 export function enforceBotConfigPermissions({ botDir, configPath, name, role, uid, userLookup }) {
@@ -342,17 +390,16 @@ export function addBot(options = {}) {
 
   let effectiveAllowedBrains;
   if (explicitAllowBrains) {
-    effectiveAllowedBrains = explicitAllowBrains;
-  } else if (
-    existingCfg
-    && Array.isArray(existingCfg.allowed_brains)
-    && existingCfg.allowed_brains.length > 0
-    && (!rawRole || rawRole === existingCfg.role)
-    && !explicitDefaultBrain
-  ) {
+    effectiveAllowedBrains = [...explicitAllowBrains];
+  } else if (existingCfg && Array.isArray(existingCfg.allowed_brains) && existingCfg.allowed_brains.length > 0) {
     effectiveAllowedBrains = normalizeAllowBrains(existingCfg.allowed_brains);
+  } else if (existingCfg?.codex_brain && effectiveDefaultBrain !== 'codex') {
+    effectiveAllowedBrains = [effectiveDefaultBrain, 'codex'];
   } else {
-    effectiveAllowedBrains = defaultAllowedBrainsForRole(effectiveRole, effectiveDefaultBrain);
+    effectiveAllowedBrains = [effectiveDefaultBrain];
+  }
+  if (!effectiveAllowedBrains.includes(effectiveDefaultBrain)) {
+    effectiveAllowedBrains = [effectiveDefaultBrain, ...effectiveAllowedBrains];
   }
 
   const usedPorts = otherBotNames
@@ -418,6 +465,7 @@ export function addBot(options = {}) {
     role: effectiveRole,
     default_brain: effectiveDefaultBrain,
     allowed_brains: effectiveAllowedBrains,
+    codex_brain: effectiveAllowedBrains.includes('codex'),
   };
 
   const initialMode = effectiveRole === 'admin' ? 0o600 : 0o640;
@@ -461,6 +509,112 @@ export function addBot(options = {}) {
     allowedBrains: effectiveAllowedBrains,
     configMode,
     botDirMode,
+  };
+}
+
+export function setBotBrains(options = {}) {
+  const {
+    name: rawName,
+    enable: rawEnable,
+    disable: rawDisable,
+    set: rawSet,
+    defaultBrain: rawDefaultBrain,
+    ...pathOverrides
+  } = options;
+
+  const name = validateBotName(rawName);
+  const paths = resolveAdminPaths(pathOverrides);
+  const botDir = path.join(paths.botsDir, name);
+  const configPath = path.join(botDir, 'config.json');
+  const existingCfg = readJsonOrNull(configPath);
+  if (!existingCfg) {
+    throw createDomainError(
+      'BOT_NOT_FOUND',
+      `Bot "${name}" is not configured yet. Run "clawbot bot add ${name}" first.`,
+    );
+  }
+
+  const alertCfg = readJsonOrNull(paths.alertConfigPath);
+  const ownerBot = alertCfg?.owner_bot || null;
+  const { role, defaultBrain: currentDefault, allowedBrains: currentAllowed } = resolveBotRoleAndBrains(
+    name,
+    existingCfg,
+    ownerBot,
+  );
+
+  const explicitDefault = rawDefaultBrain !== undefined && rawDefaultBrain !== null
+    ? normalizeBrainId(rawDefaultBrain, 'INVALID_DEFAULT_BRAIN')
+    : null;
+  const setList = rawSet !== undefined && rawSet !== null
+    ? normalizeAllowBrains(rawSet)
+    : null;
+  const enableList = rawEnable !== undefined && rawEnable !== null
+    ? normalizeAllowBrains(rawEnable)
+    : [];
+  const disableList = rawDisable !== undefined && rawDisable !== null
+    ? normalizeAllowBrains(rawDisable)
+    : [];
+
+  const nextDefault = explicitDefault || currentDefault;
+  let nextAllowed = setList ? [...setList] : [...currentAllowed];
+
+  for (const brainId of enableList) {
+    if (!nextAllowed.includes(brainId)) {
+      nextAllowed.push(brainId);
+    }
+  }
+
+  if (disableList.includes(nextDefault)) {
+    throw createDomainError(
+      'CANNOT_DISABLE_DEFAULT_BRAIN',
+      `Cannot disable active default_brain "${nextDefault}" for bot "${name}". Switch --default to another brain first.`,
+    );
+  }
+
+  if (disableList.length > 0) {
+    nextAllowed = nextAllowed.filter((brainId) => !disableList.includes(brainId));
+  }
+
+  if (setList && !explicitDefault && !nextAllowed.includes(nextDefault)) {
+    throw createDomainError(
+      'CANNOT_DISABLE_DEFAULT_BRAIN',
+      `Cannot remove active default_brain "${nextDefault}" via --set for bot "${name}" without passing --default.`,
+    );
+  }
+
+  if (!nextAllowed.includes(nextDefault)) {
+    nextAllowed.push(nextDefault);
+  }
+
+  const nextConfig = {
+    ...existingCfg,
+    role,
+    default_brain: nextDefault,
+    allowed_brains: nextAllowed,
+    codex_brain: nextAllowed.includes('codex'),
+  };
+
+  const initialMode = role === 'admin' ? 0o600 : 0o640;
+  writeJsonAtomicWithPerms(configPath, nextConfig, { mode: initialMode });
+  enforceBotConfigPermissions({
+    botDir,
+    configPath,
+    name,
+    role,
+    uid: paths.uid,
+    userLookup: paths.userLookup,
+  });
+
+  return {
+    name,
+    botDir,
+    configPath,
+    role,
+    isOwnerBot: ownerBot === name,
+    defaultBrain: nextDefault,
+    allowedBrains: nextAllowed,
+    configMode: formatModeOctal(fs.statSync(configPath).mode),
+    botDirMode: formatModeOctal(fs.statSync(botDir).mode),
   };
 }
 
@@ -544,17 +698,18 @@ function resolveBotRoleAndBrains(name, cfg, ownerBot) {
     ? cfg.role
     : (ownerBot && name === ownerBot ? 'admin' : 'user');
   const defaultBrain = typeof cfg.default_brain === 'string' && cfg.default_brain
-    ? cfg.default_brain
+    ? normalizeBrainId(cfg.default_brain, 'INVALID_DEFAULT_BRAIN')
     : 'agy';
   let allowedBrains;
   if (Array.isArray(cfg.allowed_brains) && cfg.allowed_brains.length > 0) {
-    allowedBrains = cfg.allowed_brains.map((b) => String(b).trim().toLowerCase()).filter(Boolean);
-  } else if (role === 'admin') {
-    allowedBrains = defaultAllowedBrainsForRole('admin', defaultBrain);
+    allowedBrains = normalizeAllowBrains(cfg.allowed_brains);
   } else if (cfg.codex_brain && defaultBrain !== 'codex') {
     allowedBrains = [defaultBrain, 'codex'];
   } else {
     allowedBrains = [defaultBrain];
+  }
+  if (!allowedBrains.includes(defaultBrain)) {
+    allowedBrains = [defaultBrain, ...allowedBrains];
   }
   return { role, defaultBrain, allowedBrains };
 }
@@ -600,6 +755,7 @@ export function getStatus(pathOverrides = {}) {
     repoDir: paths.repoDir,
     botsDir: paths.botsDir,
     alertConfigPath: paths.alertConfigPath,
+    sharedAuthDir: paths.sharedAuthDir,
     ownerBot,
     managerConfigured: fs.existsSync(managerUnitPath),
     bots,
@@ -732,6 +888,28 @@ export function runDoctor(pathOverrides = {}) {
     detail: unsafeConfigs,
   });
 
+  const authReport = listAuth(paths);
+  const driftedHomes = [];
+  for (const home of authReport.homes) {
+    const label = home.bot ? `${home.kind}:${home.bot}` : home.kind;
+    for (const brainId of Object.keys(CREDENTIAL_SPECS)) {
+      const linkState = home.slots[brainId]?.primary?.linkState;
+      const isDriftedBotHome = home.kind !== 'root' && (linkState === 'copied-file' || linkState === 'broken-link');
+      const isBrokenRootLink = home.kind === 'root' && linkState === 'broken-link';
+      if (isDriftedBotHome || isBrokenRootLink) {
+        driftedHomes.push(`${label}/${brainId}(${linkState})`);
+      }
+    }
+  }
+  checks.push({
+    id: 'shared-auth-drift',
+    status: driftedHomes.length > 0 ? 'warn' : 'ok',
+    summary: driftedHomes.length > 0
+      ? `Credential link drift detected: ${driftedHomes.join(', ')}`
+      : 'All bot credential slots use shared auth symlinks or are absent',
+    detail: driftedHomes,
+  });
+
   if (paths.isContainer) {
     const roles = new Set(status.bots.map((b) => b.role));
     const uids = new Set(status.bots.map((b) => b.configUid));
@@ -769,14 +947,58 @@ export function runDoctor(pathOverrides = {}) {
   };
 }
 
-export function inspectCredentialFile(filePath) {
-  let stat;
+function resolveExpectedCanonicalRealpath(canonicalPath) {
+  if (!canonicalPath) return null;
   try {
-    stat = fs.statSync(filePath);
+    return fs.realpathSync(canonicalPath);
+  } catch {}
+  try {
+    return path.join(fs.realpathSync(path.dirname(canonicalPath)), path.basename(canonicalPath));
+  } catch {
+    return path.resolve(canonicalPath);
+  }
+}
+
+export function inspectCredentialFile(filePath, expectedCanonicalPath = null) {
+  let lstat;
+  try {
+    lstat = fs.lstatSync(filePath);
   } catch (err) {
     if (err.code === 'ENOENT' || err.code === 'ENOTDIR') {
       return {
         present: false,
+        linkState: 'absent',
+        isSymlink: false,
+        targetPath: null,
+        realpath: null,
+        path: filePath,
+        size: 0,
+        bytesRead: 0,
+        truncated: false,
+        modeOctal: null,
+        mtimeMs: null,
+        fingerprint: null,
+      };
+    }
+    throw err;
+  }
+
+  const isSymlink = lstat.isSymbolicLink();
+  const targetPath = isSymlink ? fs.readlinkSync(filePath) : null;
+
+  let stat;
+  let realpath = null;
+  try {
+    stat = fs.statSync(filePath);
+    realpath = fs.realpathSync(filePath);
+  } catch (err) {
+    if (err.code === 'ENOENT' || err.code === 'ENOTDIR' || err.code === 'ELOOP') {
+      return {
+        present: false,
+        linkState: isSymlink ? 'broken-link' : 'absent',
+        isSymlink,
+        targetPath,
+        realpath: null,
         path: filePath,
         size: 0,
         bytesRead: 0,
@@ -792,6 +1014,10 @@ export function inspectCredentialFile(filePath) {
   if (!stat.isFile()) {
     return {
       present: false,
+      linkState: 'absent',
+      isSymlink,
+      targetPath,
+      realpath,
       path: filePath,
       size: 0,
       bytesRead: 0,
@@ -800,6 +1026,14 @@ export function inspectCredentialFile(filePath) {
       mtimeMs: null,
       fingerprint: null,
     };
+  }
+
+  const canonicalRealpath = resolveExpectedCanonicalRealpath(expectedCanonicalPath);
+  let linkState;
+  if (canonicalRealpath) {
+    linkState = isSymlink && realpath === canonicalRealpath ? 'shared-link' : 'copied-file';
+  } else {
+    linkState = isSymlink ? 'shared-link' : 'canonical-file';
   }
 
   const toRead = Math.min(stat.size, MAX_CREDENTIAL_READ_BYTES);
@@ -820,6 +1054,10 @@ export function inspectCredentialFile(filePath) {
 
   return {
     present: true,
+    linkState,
+    isSymlink,
+    targetPath,
+    realpath,
     path: filePath,
     size: stat.size,
     bytesRead,
@@ -918,12 +1156,29 @@ export function discoverHomes(pathOverrides = {}) {
 
 export function listAuth(pathOverrides = {}) {
   const paths = resolveAdminPaths(pathOverrides);
+  const sharedSlots = {};
+  for (const [brainId, spec] of Object.entries(CREDENTIAL_SPECS)) {
+    const canonicalPrimary = getCanonicalSlotPath(paths.sharedAuthDir, brainId, spec.primary);
+    sharedSlots[brainId] = {
+      primary: inspectCredentialFile(canonicalPrimary),
+      companions: spec.companions.map((rel) =>
+        inspectCredentialFile(getCanonicalSlotPath(paths.sharedAuthDir, brainId, rel)),
+      ),
+    };
+  }
+
   const homes = discoverHomes(paths).map((home) => {
     const slots = {};
     for (const [brainId, spec] of Object.entries(CREDENTIAL_SPECS)) {
+      const canonicalPrimary = getCanonicalSlotPath(paths.sharedAuthDir, brainId, spec.primary);
       slots[brainId] = {
-        primary: inspectCredentialFile(path.join(home.realpath, spec.primary)),
-        companions: spec.companions.map((rel) => inspectCredentialFile(path.join(home.realpath, rel))),
+        primary: inspectCredentialFile(path.join(home.realpath, spec.primary), canonicalPrimary),
+        companions: spec.companions.map((rel) =>
+          inspectCredentialFile(
+            path.join(home.realpath, rel),
+            getCanonicalSlotPath(paths.sharedAuthDir, brainId, rel),
+          ),
+        ),
       };
     }
     return {
@@ -933,63 +1188,192 @@ export function listAuth(pathOverrides = {}) {
   });
 
   const presentByBrain = {};
+  const sharedLinksByBrain = {};
+  const driftedByBrain = {};
   for (const brainId of Object.keys(CREDENTIAL_SPECS)) {
     presentByBrain[brainId] = homes.filter((h) => h.slots[brainId]?.primary?.present).length;
+    sharedLinksByBrain[brainId] = homes.filter((h) => h.slots[brainId]?.primary?.linkState === 'shared-link').length;
+    driftedByBrain[brainId] = homes.filter((h) => {
+      const state = h.slots[brainId]?.primary?.linkState;
+      return state === 'copied-file' || state === 'broken-link';
+    }).length;
   }
 
   return {
+    sharedStore: {
+      path: paths.sharedAuthDir,
+      authGroup: paths.authGroup,
+      slots: sharedSlots,
+    },
     homes,
     summary: {
       totalHomes: homes.length,
       presentByBrain,
+      sharedLinksByBrain,
+      driftedByBrain,
     },
   };
 }
 
 function ensureOwnedDir(dirPath, ownerUser, mode = 0o700) {
   fs.mkdirSync(dirPath, { recursive: true, mode });
-  fs.chmodSync(dirPath, mode);
   if (ownerUser) {
     fs.chownSync(dirPath, ownerUser.uid, ownerUser.gid);
   }
+  fs.chmodSync(dirPath, mode);
 }
 
-function copyCredentialToHome({ sourceHome, targetHome, spec, ownerUser }) {
-  const sourcePrimaryPath = path.join(sourceHome, spec.primary);
-  if (!fs.existsSync(sourcePrimaryPath)) {
-    throw createDomainError(
-      'SOURCE_CREDENTIAL_MISSING',
-      `Source credential not found for "${spec.id}" at ${sourcePrimaryPath}`,
-    );
+function isRegularFileNoFollow(filePath) {
+  try {
+    return fs.lstatSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function isReadableFileFollow(filePath) {
+  try {
+    return fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function resolveSourceCredentialPath({ explicitFromHome, canonicalPath, rootHome, relPath }) {
+  if (explicitFromHome) {
+    const candidate = path.join(explicitFromHome, relPath);
+    if (isReadableFileFollow(candidate)) {
+      return candidate;
+    }
+  }
+  const rootCandidate = path.join(rootHome, relPath);
+  if (isRegularFileNoFollow(canonicalPath)) {
+    if (
+      isRegularFileNoFollow(rootCandidate)
+      && fs.lstatSync(rootCandidate).mtimeMs > fs.lstatSync(canonicalPath).mtimeMs
+    ) {
+      return rootCandidate;
+    }
+    return canonicalPath;
+  }
+  if (isRegularFileNoFollow(rootCandidate)) {
+    return rootCandidate;
+  }
+  if (isReadableFileFollow(rootCandidate)) {
+    return rootCandidate;
+  }
+  return null;
+}
+
+function ensureSharedAuthDirs(paths, brainId) {
+  const hasSharedGroup = paths.uid === 0 && Number.isInteger(paths.authGid);
+  const dirMode = hasSharedGroup ? 0o2770 : 0o700;
+  const fileMode = hasSharedGroup ? 0o660 : 0o600;
+  const owner = hasSharedGroup
+    ? { uid: 0, gid: paths.authGid }
+    : (paths.uid === 0 ? { uid: 0, gid: 0 } : null);
+
+  const parentDir = path.dirname(paths.sharedAuthDir);
+  if (!fs.existsSync(parentDir)) {
+    fs.mkdirSync(parentDir, { recursive: true, mode: 0o755 });
+  }
+  ensureOwnedDir(paths.sharedAuthDir, owner, dirMode);
+  const brainDir = path.join(paths.sharedAuthDir, brainId);
+  ensureOwnedDir(brainDir, owner, dirMode);
+
+  return { dirMode, fileMode, owner };
+}
+
+function consolidateBrainToSharedStore({ paths, spec, explicitFromHome }) {
+  const canonicalPrimary = getCanonicalSlotPath(paths.sharedAuthDir, spec.id, spec.primary);
+  const primarySource = resolveSourceCredentialPath({
+    explicitFromHome,
+    canonicalPath: canonicalPrimary,
+    rootHome: paths.rootHome,
+    relPath: spec.primary,
+  });
+  if (!primarySource) {
+    return null;
   }
 
-  const copiedFiles = [];
-  const relativeFiles = [
-    spec.primary,
-    ...spec.companions.filter((rel) => fs.existsSync(path.join(sourceHome, rel))),
+  const { dirMode, fileMode, owner } = ensureSharedAuthDirs(paths, spec.id);
+  const primaryContent = fs.readFileSync(primarySource);
+  writeFileAtomic(canonicalPrimary, primaryContent, {
+    mode: fileMode,
+    uid: owner ? owner.uid : null,
+    gid: owner ? owner.gid : null,
+    dirMode,
+  });
+
+  const canonicalFiles = [
+    { rel: spec.primary, canonicalPath: canonicalPrimary },
   ];
 
-  for (const rel of relativeFiles) {
-    const src = path.join(sourceHome, rel);
-    const dst = path.join(targetHome, rel);
+  for (const companionRel of spec.companions) {
+    const canonicalCompanion = getCanonicalSlotPath(paths.sharedAuthDir, spec.id, companionRel);
+    const companionSource = resolveSourceCredentialPath({
+      explicitFromHome,
+      canonicalPath: canonicalCompanion,
+      rootHome: paths.rootHome,
+      relPath: companionRel,
+    });
+    if (!companionSource) continue;
+    const companionContent = fs.readFileSync(companionSource);
+    writeFileAtomic(canonicalCompanion, companionContent, {
+      mode: fileMode,
+      uid: owner ? owner.uid : null,
+      gid: owner ? owner.gid : null,
+      dirMode,
+    });
+    canonicalFiles.push({ rel: companionRel, canonicalPath: canonicalCompanion });
+  }
+
+  return canonicalFiles;
+}
+
+function replaceWithSymlinkAtomic(canonicalPath, slotPath, ownerUser) {
+  const parentDir = path.dirname(slotPath);
+  const tmpLink = path.join(
+    parentDir,
+    `.${path.basename(slotPath)}.lnk-${process.pid}-${crypto.randomBytes(6).toString('hex')}`,
+  );
+  try {
+    fs.symlinkSync(canonicalPath, tmpLink);
+    if (ownerUser) {
+      fs.lchownSync(tmpLink, ownerUser.uid, ownerUser.gid);
+    }
+    try {
+      const existingStat = fs.lstatSync(slotPath);
+      if (existingStat.isDirectory()) {
+        fs.rmSync(slotPath, { recursive: true, force: true });
+      }
+    } catch {}
+    fs.renameSync(tmpLink, slotPath);
+  } catch (err) {
+    try {
+      fs.rmSync(tmpLink, { force: true });
+    } catch {}
+    throw err;
+  }
+}
+
+function linkCredentialToHome({ canonicalFiles, targetHome, ownerUser, touchHomePerms = true }) {
+  if (touchHomePerms || !fs.existsSync(targetHome)) {
+    ensureOwnedDir(targetHome, ownerUser, 0o700);
+  }
+  const linkedFiles = [];
+  for (const { rel, canonicalPath } of canonicalFiles) {
     const relParts = rel.split('/');
     let walkDir = targetHome;
-    ensureOwnedDir(walkDir, ownerUser, 0o700);
     for (let i = 0; i < relParts.length - 1; i += 1) {
       walkDir = path.join(walkDir, relParts[i]);
       ensureOwnedDir(walkDir, ownerUser, 0o700);
     }
-    const content = fs.readFileSync(src);
-    writeFileAtomic(dst, content, {
-      mode: 0o600,
-      uid: ownerUser ? ownerUser.uid : null,
-      gid: ownerUser ? ownerUser.gid : null,
-      dirMode: 0o700,
-    });
-    copiedFiles.push(inspectCredentialFile(dst));
+    const dst = path.join(targetHome, rel);
+    replaceWithSymlinkAtomic(canonicalPath, dst, ownerUser);
+    linkedFiles.push(inspectCredentialFile(dst, canonicalPath));
   }
-
-  return copiedFiles;
+  return linkedFiles;
 }
 
 export function syncAuth(options = {}) {
@@ -998,7 +1382,6 @@ export function syncAuth(options = {}) {
     bot: targetBotName,
     all = false,
     fromHome,
-    forceAllRoles = false,
     ...pathOverrides
   } = options;
 
@@ -1009,10 +1392,13 @@ export function syncAuth(options = {}) {
 
   const brainIds = resolveCredentialBrains(brain);
   const paths = resolveAdminPaths(pathOverrides);
-  const sourceHome = path.resolve(fromHome || paths.rootHome);
-  let sourceRealpath = sourceHome;
+  const explicitFromHome = fromHome !== undefined && fromHome !== null && String(fromHome).trim() !== ''
+    ? path.resolve(fromHome)
+    : null;
+
+  let rootRealpath = paths.rootHome;
   try {
-    sourceRealpath = fs.realpathSync(sourceHome);
+    rootRealpath = fs.realpathSync(paths.rootHome);
   } catch {}
 
   const status = getStatus(paths);
@@ -1033,69 +1419,98 @@ export function syncAuth(options = {}) {
     candidateBots = [...union].sort((a, b) => a.localeCompare(b));
   }
 
+  const canonicalByBrain = new Map();
+  const sharedFiles = {};
   const synced = [];
   const skipped = [];
+
+  for (const brainId of brainIds) {
+    const spec = CREDENTIAL_SPECS[brainId];
+    const canonicalFiles = consolidateBrainToSharedStore({
+      paths,
+      spec,
+      explicitFromHome,
+    });
+    if (!canonicalFiles) {
+      if (brainIds.length === 1) {
+        const missingAt = path.join(explicitFromHome || paths.rootHome, spec.primary);
+        throw createDomainError(
+          'SOURCE_CREDENTIAL_MISSING',
+          `Source credential not found for "${brainId}" at ${missingAt}`,
+        );
+      }
+      for (const botName of candidateBots) {
+        skipped.push({ bot: botName, brain: brainId, reason: 'source-credential-missing' });
+      }
+      continue;
+    }
+
+    canonicalByBrain.set(brainId, canonicalFiles);
+    sharedFiles[brainId] = canonicalFiles.map(({ canonicalPath }) => inspectCredentialFile(canonicalPath));
+
+    if (fs.existsSync(paths.rootHome)) {
+      const rootOwner = paths.uid === 0 ? { uid: 0, gid: 0 } : null;
+      linkCredentialToHome({
+        canonicalFiles,
+        targetHome: rootRealpath,
+        ownerUser: rootOwner,
+        touchHomePerms: false,
+      });
+    }
+  }
 
   for (const botName of candidateBots) {
     const meta = botMetaByName.get(botName) || {
       name: botName,
       role: 'user',
-      defaultBrain: 'agy',
-      allowedBrains: ['agy'],
     };
 
-    let botHomes = (homesByBot.get(botName) || []).filter((h) => h.realpath !== sourceRealpath);
+    let botHomes = (homesByBot.get(botName) || []).filter((h) => h.realpath !== rootRealpath);
+    let usesRootHome = false;
     if (botHomes.length === 0) {
-      if (meta.role === 'admin' && !targetBotName) {
-        for (const brainId of brainIds) {
-          skipped.push({ bot: botName, brain: brainId, reason: 'shares-root-home' });
+      if (meta.role === 'admin') {
+        usesRootHome = true;
+      } else {
+        const createdPath = path.join(paths.homeBaseDir, botName);
+        const ownerUser = paths.uid === 0 ? paths.userLookup(`clawbot-${botName}`) : null;
+        ensureOwnedDir(createdPath, ownerUser, 0o700);
+        const real = fs.realpathSync(createdPath);
+        if (real === rootRealpath) {
+          usesRootHome = true;
+        } else {
+          botHomes = [{ kind: 'sandbox-home', bot: botName, path: createdPath, realpath: real }];
         }
-        continue;
       }
-      const createdPath = path.join(paths.homeBaseDir, botName);
-      const ownerUser = paths.uid === 0 ? paths.userLookup(`clawbot-${botName}`) : null;
-      ensureOwnedDir(createdPath, ownerUser, 0o700);
-      const real = fs.realpathSync(createdPath);
-      if (real === sourceRealpath) {
-        for (const brainId of brainIds) {
-          skipped.push({ bot: botName, brain: brainId, reason: 'shares-root-home' });
-        }
-        continue;
-      }
-      botHomes = [{ kind: 'sandbox-home', bot: botName, path: createdPath, realpath: real }];
     }
 
     for (const brainId of brainIds) {
-      const spec = CREDENTIAL_SPECS[brainId];
-      if (all && !forceAllRoles && meta.role === 'user' && !meta.allowedBrains.includes(brainId)) {
-        skipped.push({
+      const canonicalFiles = canonicalByBrain.get(brainId);
+      if (!canonicalFiles) continue;
+
+      if (usesRootHome) {
+        const rootOwner = paths.uid === 0 ? { uid: 0, gid: 0 } : null;
+        const files = linkCredentialToHome({
+          canonicalFiles,
+          targetHome: fs.existsSync(paths.rootHome) ? rootRealpath : paths.rootHome,
+          ownerUser: rootOwner,
+          touchHomePerms: !fs.existsSync(paths.rootHome),
+        });
+        synced.push({
           bot: botName,
           brain: brainId,
-          reason: 'brain-not-allowed',
-          allowedBrains: meta.allowedBrains,
+          home: paths.rootHome,
+          files,
         });
-        continue;
-      }
-
-      const sourcePrimary = path.join(sourceHome, spec.primary);
-      if (!fs.existsSync(sourcePrimary)) {
-        if (brainIds.length === 1) {
-          throw createDomainError(
-            'SOURCE_CREDENTIAL_MISSING',
-            `Source credential not found for "${brainId}" at ${sourcePrimary}`,
-          );
-        }
-        skipped.push({ bot: botName, brain: brainId, reason: 'source-credential-missing' });
         continue;
       }
 
       const ownerUser = paths.uid === 0 ? paths.userLookup(`clawbot-${botName}`) : null;
       for (const home of botHomes) {
-        const files = copyCredentialToHome({
-          sourceHome,
+        const files = linkCredentialToHome({
+          canonicalFiles,
           targetHome: home.realpath,
-          spec,
           ownerUser,
+          touchHomePerms: true,
         });
         synced.push({
           bot: botName,
@@ -1108,7 +1523,9 @@ export function syncAuth(options = {}) {
   }
 
   return {
-    sourceHome,
+    sharedAuthDir: paths.sharedAuthDir,
+    sourceHome: explicitFromHome || paths.rootHome,
+    sharedFiles,
     synced,
     skipped,
   };
@@ -1207,6 +1624,31 @@ function defaultScanLingeringProcesses({ matchers, targetHomes, targetBots, incl
   return matches;
 }
 
+function removeSlotFileIdempotent(filePath, processedSlotTargets, removedFiles, alreadyAbsent) {
+  let slotTarget = path.resolve(filePath);
+  try {
+    const parentReal = fs.realpathSync(path.dirname(filePath));
+    slotTarget = path.join(parentReal, path.basename(filePath));
+  } catch {}
+
+  if (processedSlotTargets.has(slotTarget)) {
+    return;
+  }
+  processedSlotTargets.add(slotTarget);
+
+  try {
+    fs.lstatSync(filePath);
+    fs.unlinkSync(filePath);
+    removedFiles.push(filePath);
+  } catch (err) {
+    if (err.code === 'ENOENT' || err.code === 'ENOTDIR') {
+      alreadyAbsent.push(filePath);
+    } else {
+      throw err;
+    }
+  }
+}
+
 export function logoutAuth(options = {}) {
   const {
     brain = 'agy',
@@ -1227,16 +1669,26 @@ export function logoutAuth(options = {}) {
   const brainIds = resolveCredentialBrains(brain);
   const paths = resolveAdminPaths(pathOverrides);
 
+  let rootRealpath = path.resolve(paths.rootHome);
+  try {
+    rootRealpath = fs.realpathSync(paths.rootHome);
+  } catch {}
+
   const targetHomeDirs = [];
   const seenDirs = new Set();
   const targetBots = new Set();
 
-  const addCandidateDir = (dirPath, botName = null) => {
+  const addCandidateDir = (dirPath, botName = null, allowRoot = false) => {
     if (botName) targetBots.add(botName);
     if (!fs.existsSync(dirPath)) return;
     const key = path.resolve(dirPath);
-    if (seenDirs.has(key)) return;
-    seenDirs.add(key);
+    let realKey = key;
+    try {
+      realKey = fs.realpathSync(key);
+    } catch {}
+    if (!allowRoot && realKey === rootRealpath) return;
+    if (seenDirs.has(realKey)) return;
+    seenDirs.add(realKey);
     targetHomeDirs.push(key);
   };
 
@@ -1263,39 +1715,29 @@ export function logoutAuth(options = {}) {
   }
 
   if (includeRoot) {
-    addCandidateDir(paths.rootHome, null);
+    addCandidateDir(paths.rootHome, null, true);
   }
 
   const removedFiles = [];
   const alreadyAbsent = [];
-  const processedRealTargets = new Set();
+  const processedSlotTargets = new Set();
 
   for (const homeDir of targetHomeDirs) {
     for (const brainId of brainIds) {
       const spec = CREDENTIAL_SPECS[brainId];
       const tokenPath = path.join(homeDir, spec.primary);
-      let canonicalTarget = tokenPath;
-      try {
-        const parentReal = fs.realpathSync(path.dirname(tokenPath));
-        canonicalTarget = path.join(parentReal, path.basename(tokenPath));
-      } catch {}
+      removeSlotFileIdempotent(tokenPath, processedSlotTargets, removedFiles, alreadyAbsent);
+    }
+  }
 
-      if (processedRealTargets.has(canonicalTarget)) {
-        continue;
+  if (includeRoot) {
+    for (const brainId of brainIds) {
+      const spec = CREDENTIAL_SPECS[brainId];
+      if (!fs.existsSync(paths.rootHome)) {
+        alreadyAbsent.push(path.join(paths.rootHome, spec.primary));
       }
-      processedRealTargets.add(canonicalTarget);
-
-      try {
-        fs.lstatSync(tokenPath);
-        fs.unlinkSync(tokenPath);
-        removedFiles.push(tokenPath);
-      } catch (err) {
-        if (err.code === 'ENOENT' || err.code === 'ENOTDIR') {
-          alreadyAbsent.push(tokenPath);
-        } else {
-          throw err;
-        }
-      }
+      const canonicalPrimary = getCanonicalSlotPath(paths.sharedAuthDir, brainId, spec.primary);
+      removeSlotFileIdempotent(canonicalPrimary, processedSlotTargets, removedFiles, alreadyAbsent);
     }
   }
 
