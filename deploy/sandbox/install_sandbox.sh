@@ -448,7 +448,7 @@ consolidate_one_brain_auth() {
     */*) install -d -m 700 "$AGY_FROM/${rel_dir%%/*}" ;;
   esac
   install -d -m 700 "$src_dir"
-  local tmp src_real dst_real comp comp_dst comp_legacy h
+  local tmp src_real dst_real comp comp_dst comp_legacy h hu
   if [ -f "$src_dir/$primary" ] && [ ! -L "$src_dir/$primary" ]; then
     tmp="$SHARED_AUTH/$brain/.$primary.tmp.$$"
     install -o root -g "$AUTH_GROUP" -m 0660 "$src_dir/$primary" "$tmp" || return 1
@@ -495,6 +495,8 @@ consolidate_one_brain_auth() {
           src_real=$(readlink "$h/$rel_dir/$comp" 2>/dev/null || true)
           if [ "$src_real" = "$comp_legacy" ] || [ "$(readlink -f "$h/$rel_dir/$comp" 2>/dev/null || true)" = "$(readlink -f "$comp_legacy" 2>/dev/null || echo "$comp_legacy")" ]; then
             ln -sfn "$comp_dst" "$h/$rel_dir/$comp"
+            hu=$(user_of "$(basename "$h")")
+            id "$hu" >/dev/null 2>&1 && chown -h "$hu:$hu" "$h/$rel_dir/$comp"
           fi
         fi
       done
