@@ -62,7 +62,6 @@ export function createChatLogger(botRoot = process.cwd()) {
       }
     } catch {}
   };
-  writeLog.appendLog = writeLog;
   return writeLog;
 }
 

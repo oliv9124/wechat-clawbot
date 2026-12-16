@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { MEMORY_MAX_CHARS, TOPIC_MAX_CHARS } from '../memory_config.js';
-import { agyAdapter, agyActiveCount, runAgent } from './agy.js';
+import { agyAdapter, agyActiveCount } from './agy.js';
 import {
   codexAdapter,
   codexActiveCount,
@@ -8,7 +8,6 @@ import {
   codexRotationReason,
   codexSkillsIndex,
   quotaPct,
-  runCodex,
 } from './codex.js';
 import {
   NO_CODEX_MESSAGE,
@@ -199,20 +198,22 @@ export function executeBrainTurn({
     const q = readStateAt('codex_quota', botRoot);
     const w = win || [q.secondary, q.primary].find((x) => x && quotaPct(x) >= 100 && Number(x.resets_at) * 1000 > Date.now()) || null;
     const when = w ? bjWhen(w.resets_at) : '';
+    const fallbackAdapter = getBrainAdapter(defaultBrainId(rawConfig)) || agyAdapter;
     const switched = readStateAt('brain', botRoot).mode === 'codex';
-    if (switched) writeStateAt('brain', { mode: 'agy', changed_at: Date.now(), quota_off_at: Date.now() }, botRoot);
-    console.log(`[GPT 额度用完] 这条改用 Antigravity${switched ? '，GPT 模式也切回去了' : ''}`);
-    const agyState = useMainConversation ? readStateAt('routine', botRoot) : {};
+    if (switched) writeStateAt('brain', { mode: fallbackAdapter.id, changed_at: Date.now(), quota_off_at: Date.now() }, botRoot);
+    console.log(`[GPT 额度用完] 这条改用 ${fallbackAdapter.label}${switched ? '，GPT 模式也切回去了' : ''}`);
+    const agyState = useMainConversation ? readStateAt(fallbackAdapter.stateName, botRoot) : {};
     let agyConv = useMainConversation ? agyState.conversation_id || null : null;
     if (agyConv && conversationRotationReason(agyState, agyConv)) agyConv = null;
     const note = '\n[系统备注：主人这条本来要交给 GPT，但 GPT 的额度用完了，这条由你直接回答；不要去找别的模型或 GPT 代答，也不用提额度的事（系统会在回复末尾说明）。]';
-    const res = await runAgent(
-      `${promptHead}${agyConv ? getRecentChatContext(5, { botRoot }) : freshRecent}${note}${promptTail}`,
-      agyConv,
-      `${promptHead}${freshRecent}${note}${promptTail}`,
-      replyTagsFile,
-      { botRoot, rawConfig }
-    );
+    const res = await fallbackAdapter.runTurn({
+      promptText: `${promptHead}${agyConv ? getRecentChatContext(5, { botRoot }) : freshRecent}${note}${promptTail}`,
+      conversationId: agyConv,
+      freshPrompt: `${promptHead}${freshRecent}${note}${promptTail}`,
+      tagsFile: replyTagsFile,
+      botRoot,
+      rawConfig,
+    });
     return {
       ...res,
       previousConversationId: agyConv,
@@ -237,7 +238,13 @@ export function executeBrainTurn({
     return codexQuotaFallback(exhausted);
   }
 
-  return runCodex(fullMessage, currentConvId, freshMessage, replyTagsFile, { botRoot })
+  return codexAdapter.runTurn({
+    promptText: fullMessage,
+    conversationId: currentConvId,
+    freshPrompt: freshMessage,
+    tagsFile: replyTagsFile,
+    botRoot,
+  })
     .catch((err) => (err.agentFailure === 'quota' ? codexQuotaFallback(null) : Promise.reject(err)))
     .finally(() => {
       try { writeStateAt('brain', { last_used_at: Date.now() }, botRoot); } catch {}

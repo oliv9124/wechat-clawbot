@@ -176,24 +176,23 @@ export function isPathAllowedForThisBot(p, botRoot = process.cwd()) {
   } catch {
     return false;
   }
+  let rootReal = botRoot;
+  try { rootReal = fs.realpathSync(botRoot); } catch {}
+  if (real.startsWith(botRoot + path.sep) || real.startsWith(rootReal + path.sep)) {
+    return true;
+  }
+  const botsParent = path.dirname(rootReal);
+  if (botsParent !== '/' && real.startsWith(botsParent + path.sep)) {
+    return false;
+  }
   if (real.startsWith('/tmp/')) {
-    let rootReal = botRoot;
-    try { rootReal = fs.realpathSync(botRoot); } catch {}
-    if (rootReal.startsWith('/tmp/')) {
-      const botsRoot = path.dirname(rootReal);
-      if (path.basename(botsRoot) === 'bots' && real.startsWith(botsRoot + path.sep) && !real.startsWith(rootReal + path.sep)) {
-        return false;
-      }
-    }
     try {
       return fs.statSync(real).uid === process.getuid();
     } catch {
       return false;
     }
   }
-  let rootReal = botRoot;
-  try { rootReal = fs.realpathSync(botRoot); } catch {}
-  return real.startsWith(botRoot + path.sep) || real.startsWith(rootReal + path.sep);
+  return false;
 }
 
 export function extractMediaPaths(text, botRoot = process.cwd()) {
