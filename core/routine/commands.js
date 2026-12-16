@@ -1,0 +1,539 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  sendWechatReply,
+  loadConfig,
+  writeJsonAtomic,
+} from '../wechat_reply.js';
+import { listPending } from '../inbox.js';
+import { ownerBotName, findBotByName, parseMemoryCommand, showChanges, undoItems } from '../memory_history.js';
+import { parseCredentialCommand, saveSkillCredential, credentialHelp, isInstalled } from '../skills.js';
+import {
+  menuPick,
+  listAgyModels,
+  accountDefaultModel,
+  chosenModel,
+  brainMenuItems,
+  brainMenuText,
+  modelMenuItems,
+  modelMenuText,
+  modelUnavailableNotice,
+  modelErrorHint,
+  listCodexModels,
+  codexConfig,
+  codexDefaultModel,
+  codexDefaultEffort,
+  chosenCodexModel,
+  chosenEffort,
+  codexModelMenuItems,
+  codexModelMenuText,
+  effortMenuItems,
+  effortMenuText,
+  effortName,
+} from '../brain_menu.js';
+import { readAgyUsage, readCodexLimits, quotaReportText } from '../quota.js';
+import {
+  bjWhen,
+  readStateAt,
+  writeStateAt,
+  agentLoginNotice,
+  timeoutNotice,
+  formatFriendlyError,
+} from './delivery.js';
+import {
+  getCodexExe,
+  getCodexHome,
+  codexQuotaExhausted,
+  codexQuotaReport,
+  codexQuotaNote,
+  codexActiveCount,
+} from '../brains/codex.js';
+
+export { bjWhen };
+export const NO_CODEX_MESSAGE = '这个号没开 GPT 大脑，要用的话请管理员开一下。';
+
+export function readRawBotConfig(botRoot = process.cwd()) {
+  const sameCwd = path.resolve(botRoot) === path.resolve(process.cwd());
+  const configPath = sameCwd && process.env.BOT_CONFIG_PATH
+    ? process.env.BOT_CONFIG_PATH
+    : path.join(botRoot, 'config.json');
+  let raw;
+  try {
+    raw = fs.readFileSync(configPath, 'utf-8');
+  } catch (err) {
+    if (err.code === 'ENOENT') return {};
+    throw err;
+  }
+  const parsed = JSON.parse(raw);
+  return parsed && typeof parsed === 'object' ? parsed : {};
+}
+
+export function defaultBrainId(rawConfig = {}) {
+  const raw = typeof rawConfig?.default_brain === 'string' ? rawConfig.default_brain.trim().toLowerCase() : '';
+  return raw || 'agy';
+}
+
+export function allowedBrains(rawConfig = {}) {
+  if (Array.isArray(rawConfig?.allowed_brains)) {
+    const normalized = [...new Set(rawConfig.allowed_brains.map((x) => String(x || '').trim().toLowerCase()).filter(Boolean))];
+    if (normalized.length > 0) return normalized;
+  }
+  const def = defaultBrainId(rawConfig);
+  if (rawConfig?.role === 'user') {
+    return rawConfig.codex_brain === true ? [...new Set([def, 'codex'])] : [def];
+  }
+  return rawConfig?.codex_brain ? [...new Set([def, 'codex'])] : [def];
+}
+
+export function isBrainAllowed(brainId, rawConfig = {}) {
+  const id = String(brainId || '').trim().toLowerCase();
+  return Boolean(id) && allowedBrains(rawConfig).includes(id);
+}
+
+export function isAdminBot(botRoot = process.cwd(), rawConfig = readRawBotConfig(botRoot)) {
+  if (rawConfig?.role === 'user') return false;
+  if (rawConfig?.role === 'admin') return true;
+  const owner = ownerBotName();
+  return Boolean(owner && owner === path.basename(botRoot));
+}
+
+export function resolveBotName(name, botsDir, config = {}, {
+  botRoot = process.cwd(),
+  rawConfig = readRawBotConfig(botRoot),
+  managed = false,
+} = {}) {
+  const want = String(name || '').trim().toLowerCase();
+  if (!want) return null;
+  const self = path.basename(botRoot);
+  const selfNames = new Set(
+    [self, config?.bot_name, rawConfig?.bot_name]
+      .map((x) => String(x || '').trim().toLowerCase())
+      .filter(Boolean)
+  );
+  if (selfNames.has(want)) {
+    return self;
+  }
+  if (!isAdminBot(botRoot, rawConfig)) return null;
+  if (!managed) return findBotByName(name, { botsDir });
+  let list = [];
+  try { list = readStateAt('manager_bots', botRoot); } catch {}
+  const hit = (Array.isArray(list) ? list : []).find(
+    (b) => String(b.bot).toLowerCase() === want || String(b.name).toLowerCase() === want
+  );
+  return hit ? hit.bot : null;
+}
+
+export function cleanOldRequests(botRoot = process.cwd()) {
+  const dir = path.join(botRoot, 'data', 'requests');
+  let files = [];
+  try { files = fs.readdirSync(dir); } catch { return; }
+  for (const f of files) {
+    try {
+      if (Date.now() - fs.statSync(path.join(dir, f)).mtimeMs > 600_000) fs.rmSync(path.join(dir, f), { force: true });
+    } catch {}
+  }
+}
+
+export function parseBrainCommand(text) {
+  const raw = String(text || '').trim();
+  const named = raw.replace(/^[@＠]?[^\s，,：:。.!！?？]{1,6}[，,：:\s]+/, '');
+  for (const t of named === raw ? [raw] : [raw, named]) {
+    const c = t.replace(/[\s。.!！~～?？]+$/u, '');
+    if (/^(大脑|查大脑|看大脑|切换大脑)$/.test(c)) return { kind: 'brain_menu' };
+    if (/^(模型|查模型|看模型|切模型|换模型|有哪些模型)$/.test(c)) return { kind: 'model_menu' };
+    if (/^(查|看|切|换)?\s*(gpt|codex)\s*的?\s*模型$|^(gpt|codex)\s*有哪些模型$/i.test(c)) return { kind: 'gpt_model_menu' };
+    if (/^(查|看|切|换)?\s*(agy|antigravity)\s*的?\s*模型$|^(agy|antigravity)\s*有哪些模型$/i.test(c)) return { kind: 'agy_model_menu' };
+    if (/^(查|看|切|换|改)?\s*((gpt|codex)\s*的?\s*)?(推理(强度)?|思考强度)$/i.test(c)) return { kind: 'effort_menu' };
+    if (/^(切回默认|恢复默认|恢复默认模型|用默认模型)$/.test(c)) return { kind: 'reset' };
+    if (/^(((切到|切换到|换成|改用)\s*(gpt|codex)|(用|换|调用|切|切换|开)\s*gpt)(\s*模式)?|gpt\s*模式)$/i.test(c)) return { kind: 'on' };
+    if (/^(切回来|切回去|换回来|退出\s*gpt(\s*模式)?|(用|换|切|切到|切换|切换到|换成|改用)\s*agy|用默认大脑)$/i.test(c)) return { kind: 'off' };
+    if (/^(查(一下|下|看|询)?|看(一下|下)?)?\s*(我的?\s*)?((gpt|codex|agy|antigravity|大脑|两边|两个大脑)\s*的?\s*)?(额度|用量|余量|配额)(还剩多少|还有多少|剩多少|怎么样|多少|情况)?$/i.test(c)) return { kind: 'quota' };
+    if (/^(用|让|请|叫|调用|切换到|切换|切到|切|换成|换|改用|开)?\s*gpt\s*[，,:：]?\s*\S/i.test(t)) return { kind: 'once' };
+  }
+  return null;
+}
+
+export function isMenuPick(text, botRoot = process.cwd()) {
+  try {
+    return Boolean(menuPick(text, readStateAt('brain', botRoot)));
+  } catch {
+    return false;
+  }
+}
+
+export function withModelHint(text, err) {
+  return err?.chosenModel && err.agentFailure !== 'auth' ? `${text}\n${modelErrorHint(err.chosenModel.name)}` : text;
+}
+
+export function agyQuotaNotice(q, rawConfig = {}) {
+  const when = q?.resetsAt ? bjWhen(q.resetsAt / 1000) : '';
+  const codexEnabled = isBrainAllowed('codex', rawConfig);
+  return `默认大脑（Antigravity）的额度用完了${when ? `，大约${when} 恢复` : '，要过一阵才能恢复'}。${codexEnabled ? '急的话说「切到 GPT」先用 GPT；' : ''}发「额度」可以看还剩多少。`;
+}
+
+export function formatTurnErrorReply(err, {
+  botName = '小助理',
+  userNickname = '主人',
+  rawConfig = {},
+  timeoutMs = Number(process.env.ROUTINE_AGENT_TIMEOUT_MS) || 60 * 60_000,
+  isBackground = false,
+} = {}) {
+  if (!isBackground) {
+    if (err?.agentFailure === 'auth') return agentLoginNotice(botName);
+    if (err?.agentFailure === 'agy_quota') return agyQuotaNotice(err.agyQuota, rawConfig);
+    if (err?.agentFailure === 'model') return modelUnavailableNotice(err.chosenModel?.name || '选的模型');
+    return withModelHint(
+      err?.agentFailure === 'timeout' ? timeoutNotice(userNickname, timeoutMs) : formatFriendlyError(err, botName, userNickname),
+      err
+    );
+  }
+  const prefix = '🔔 【后台任务执行提醒】\n';
+  if (err?.agentFailure === 'auth') return `${prefix}${userNickname}，${agentLoginNotice(botName)}`;
+  if (err?.agentFailure === 'agy_quota') return `${prefix}${agyQuotaNotice(err.agyQuota, rawConfig)}`;
+  if (err?.agentFailure === 'model') return `${prefix}${modelUnavailableNotice(err.chosenModel?.name || '选的模型')}`;
+  return withModelHint(
+    err?.agentFailure === 'timeout'
+      ? `${prefix}${timeoutNotice(userNickname, timeoutMs)}`
+      : `${prefix}${formatFriendlyError(err, botName, userNickname)}`,
+    err
+  );
+}
+
+export async function quotaCommandReply(st, rawConfig = {}, { botRoot = process.cwd(), env = process.env } = {}) {
+  const codexEnabled = isBrainAllowed('codex', rawConfig);
+  const codexExe = getCodexExe(env);
+  const codexHome = getCodexHome(botRoot, env);
+  const [agy, codex] = await Promise.all([
+    readAgyUsage({ cwd: botRoot, env }),
+    codexEnabled ? readCodexLimits({ exe: codexExe, cwd: botRoot, env: { ...env, CODEX_HOME: codexHome } }) : null,
+  ]);
+  console.log(`[额度] 直接查，不调用 AI：Antigravity ${agy.ok ? `查到 ${agy.rows.length} 项` : `没查到（${agy.why}）`}${codexEnabled ? `，GPT ${codex.ok ? '查到了' : `没查到（${codex.why}）`}` : ''}`);
+  let agyHit = null;
+  try { agyHit = readStateAt('agy_quota', botRoot); } catch {}
+  const codexRecorded = codexEnabled && !codex.ok ? codexQuotaReport(st?.mode, botRoot).split('\n').slice(0, -1).join('\n') : '';
+  return quotaReportText({
+    agy,
+    codex,
+    codexEnabled,
+    codexRecorded,
+    agyHit,
+    mode: codexEnabled && st?.mode === 'codex' ? 'codex' : 'agy',
+    when: bjWhen,
+  });
+}
+
+export async function brainCommandReply(cmd, pick, rawConfig = {}, { botRoot = process.cwd(), env = process.env } = {}) {
+  const now = Date.now();
+  const st = readStateAt('brain', botRoot);
+  const chosen = chosenModel(st);
+  const gptChosen = chosenCodexModel(st);
+  const gptEffort = chosenEffort(st);
+  const defaultName = accountDefaultModel(env?.HOME);
+  const codexHome = getCodexHome(botRoot, env);
+  const codexExe = getCodexExe(env);
+  const codexCfg = codexConfig(codexHome);
+  const codexEnabled = isBrainAllowed('codex', rawConfig);
+  const codexCatalog = () => listCodexModels({ exe: codexExe, cwd: botRoot, env: { ...env, CODEX_HOME: codexHome } });
+
+  if (pick && !pick.item) {
+    console.log(`[菜单] 回了 ${pick.n}，菜单里没有这一项`);
+    return `菜单里没有 ${pick.n}，回 1–${pick.menu.items.length} 里的数字（不换了就说别的）。`;
+  }
+  if (pick) writeStateAt('brain', { menu: null }, botRoot);
+
+  const codexBlocked = () => {
+    if (!codexEnabled) return NO_CODEX_MESSAGE;
+    const empty = codexQuotaExhausted(botRoot);
+    if (!empty) return '';
+    console.log('[切换大脑] GPT 额度用完了，没切');
+    return `GPT 的额度用完了，${bjWhen(empty.resets_at)} 恢复，先接着用默认的大脑。`;
+  };
+  const toCodex = () => {
+    const blocked = codexBlocked();
+    if (blocked) return blocked;
+    writeStateAt('brain', { mode: 'codex', changed_at: now, last_used_at: now }, botRoot);
+    console.log('[切换大脑] GPT（Codex）');
+    return '好，接下来用 GPT 回答（说「切回来」换回）。';
+  };
+  const toAgy = () => {
+    writeStateAt('brain', { mode: 'agy', changed_at: now }, botRoot);
+    console.log('[切换大脑] Antigravity');
+    return `好，换回来了，接下来用默认的大脑回答${chosen ? `（模型：${chosen.name}）` : ''}。`;
+  };
+  const usingCodex = st.mode === 'codex' && codexEnabled;
+  const leftCodex = usingCodex ? '也从 GPT 切回了 Antigravity。' : '';
+  const joinedCodex = usingCodex ? '' : '也切到了 GPT。';
+
+  if (pick?.menu.kind === 'brain') return pick.item.brain === 'codex' ? toCodex() : toAgy();
+  if (pick?.menu.kind === 'effort' || pick?.menu.kind === 'gpt_model') {
+    const blocked = codexBlocked();
+    if (blocked) return blocked;
+    if (pick.menu.kind === 'effort') {
+      const e = pick.item.effort;
+      writeStateAt('brain', { mode: 'codex', changed_at: now, last_used_at: now, gpt_effort: e === pick.menu.default_effort ? null : e }, botRoot);
+      console.log(`[切换推理强度] ${e}`);
+      return `GPT 的推理强度改成「${effortName(e)}」，下一条消息生效。${joinedCodex}`;
+    }
+    const item = pick.item;
+    const levels = Array.isArray(item.levels) ? item.levels : [];
+    const dropEffort = Boolean(gptEffort && levels.length && !levels.includes(gptEffort));
+    writeStateAt('brain', {
+      mode: 'codex',
+      changed_at: now,
+      last_used_at: now,
+      gpt_model: item.reset ? null : item.id,
+      gpt_model_name: item.reset ? null : item.name,
+      ...(dropEffort ? { gpt_effort: null } : {}),
+    }, botRoot);
+    console.log(`[切换 GPT 模型] ${item.reset ? '恢复默认' : item.id}`);
+    const what = item.reset ? `已恢复 GPT 的默认模型${pick.menu.default_name ? `（${pick.menu.default_name}）` : ''}` : `已切换到 ${pick.n}. ${item.name}`;
+    const fallback = codexCfg.effort || item.defaultLevel;
+    const effortNote = dropEffort ? `这个模型没有「${effortName(gptEffort)}」这一档，推理强度回到默认${fallback ? `的「${effortName(fallback)}」` : ''}。` : '';
+    return `${what}，下一条消息生效。${joinedCodex}${effortNote}`;
+  }
+  if (pick) {
+    if (pick.item.reset) {
+      writeStateAt('brain', { mode: 'agy', changed_at: now, agy_model: null, agy_model_name: null }, botRoot);
+      console.log('[切换模型] Antigravity 恢复默认');
+      return `已恢复默认模型${defaultName ? `（${defaultName}）` : ''}，下一条消息生效。${leftCodex}`;
+    }
+    writeStateAt('brain', { mode: 'agy', changed_at: now, agy_model: pick.item.id, agy_model_name: pick.item.name }, botRoot);
+    console.log(`[切换模型] ${pick.item.id}`);
+    return `已切换到 ${pick.n}. ${pick.item.name}，下一条消息生效。${leftCodex}`;
+  }
+
+  if (cmd.kind === 'on') return toCodex();
+  if (cmd.kind === 'off') return toAgy();
+  if (cmd.kind === 'reset') {
+    writeStateAt('brain', { mode: 'agy', changed_at: now, agy_model: null, agy_model_name: null, gpt_model: null, gpt_model_name: null, gpt_effort: null }, botRoot);
+    console.log('[切换大脑] 大脑和模型都恢复默认');
+    const gptToo = gptChosen || gptEffort ? 'GPT 的模型和推理强度也恢复默认了。' : '';
+    return `好，大脑和模型都恢复默认了：接下来用 Antigravity、账号设置里的模型${defaultName ? `（${defaultName}）` : ''}回答。${gptToo}`;
+  }
+  if (cmd.kind === 'quota') return quotaCommandReply(st, rawConfig, { botRoot, env });
+  if (cmd.kind === 'brain_menu') {
+    writeStateAt('brain', { menu: { kind: 'brain', at: now, items: brainMenuItems() } }, botRoot);
+    const modelName = chosen ? chosen.name : defaultName ? `${defaultName}，账号默认` : '账号默认';
+    let codexNote = '';
+    if (codexEnabled) {
+      const cat = gptChosen ? null : await codexCatalog();
+      const def = cat?.ok ? codexDefaultModel(cat.models, codexCfg) : null;
+      const eff = gptEffort || codexDefaultEffort(def, codexCfg);
+      codexNote = [
+        `模型：${gptChosen ? gptChosen.name : def ? `${def.name}，默认` : '默认'}`,
+        eff ? `推理：${effortName(eff)}${gptEffort ? '' : '，默认'}` : '',
+        codexQuotaNote(botRoot),
+      ].filter(Boolean).join('；');
+    }
+    console.log('[大脑菜单] 已发');
+    return brainMenuText({ mode: st.mode, codexEnabled, codexNote, modelName });
+  }
+  if (cmd.kind === 'gpt_model_menu' || cmd.kind === 'effort_menu' || (cmd.kind === 'model_menu' && usingCodex)) {
+    if (!codexEnabled) return NO_CODEX_MESSAGE;
+    const cat = await codexCatalog();
+    if (!cat.ok) {
+      writeStateAt('brain', { menu: null }, botRoot);
+      console.warn(`[GPT 菜单] 没拿到模型目录：Codex ${cat.why}${cat.detail ? `（${cat.detail}）` : ''}`);
+      return `暂时拿不到 GPT 的模型目录（Codex ${cat.why}），过一会儿再试。`;
+    }
+    const def = codexDefaultModel(cat.models, codexCfg);
+    if (cmd.kind === 'effort_menu') {
+      const cur = (gptChosen && cat.models.find((m) => m.id === gptChosen.id)) || def;
+      const levels = cur?.levels?.length ? cur.levels : ['low', 'medium', 'high', 'xhigh', 'max'];
+      const defaultEffort = codexDefaultEffort(cur, codexCfg);
+      writeStateAt('brain', { menu: { kind: 'effort', at: now, items: effortMenuItems(levels), default_effort: defaultEffort } }, botRoot);
+      console.log(`[推理菜单] 已发：${levels.length} 档`);
+      return effortMenuText({ levels, chosen: gptEffort, defaultEffort, modelName: cur?.name || gptChosen?.name || '' });
+    }
+    writeStateAt('brain', { menu: { kind: 'gpt_model', at: now, items: codexModelMenuItems(cat.models, def), default_name: def?.name || '' } }, botRoot);
+    console.log(`[GPT 模型菜单] 已发：${cat.models.length} 个`);
+    return codexModelMenuText({ models: cat.models, chosen: gptChosen, def });
+  }
+  const res = await listAgyModels({ cwd: botRoot, env });
+  if (!res.ok) {
+    writeStateAt('brain', { menu: null }, botRoot);
+    console.warn(`[模型菜单] 没拿到模型列表：agy ${res.why}${res.detail ? `（${res.detail}）` : ''}`);
+    return `暂时拿不到模型列表（agy ${res.why}），过一会儿再试。现在用的是${chosen ? `「${chosen.name}」` : `账号默认的模型${defaultName ? `「${defaultName}」` : ''}`}。`;
+  }
+  writeStateAt('brain', { menu: { kind: 'model', at: now, items: modelMenuItems(res.models) } }, botRoot);
+  console.log(`[模型菜单] 已发：${res.models.length} 个${res.hidden ? `（另有 ${res.hidden} 个 Claude 不列）` : ''}`);
+  return modelMenuText({ models: res.models, chosen, defaultName });
+}
+
+function listPendingAt(botRoot = process.cwd()) {
+  if (path.resolve(botRoot) === path.resolve(process.cwd())) return listPending();
+  try {
+    return fs.readdirSync(path.join(botRoot, 'data', 'inbox', 'pending')).filter((f) => f.endsWith('.json')).sort();
+  } catch {
+    return [];
+  }
+}
+
+export async function checkCodexIdle({
+  botRoot = process.cwd(),
+  codexBusy = codexActiveCount(),
+  hasInFlight = false,
+  pushRateLimiter = null,
+  appendLog = () => {},
+} = {}) {
+  let rawConfig;
+  let config;
+  try {
+    rawConfig = readRawBotConfig(botRoot);
+    const customCfg = path.resolve(botRoot) === path.resolve(process.cwd()) ? null : path.join(botRoot, 'config.json');
+    config = loadConfig(customCfg);
+  } catch {
+    return false;
+  }
+  if (!isBrainAllowed('codex', rawConfig)) return false;
+  const minutes = Number(rawConfig.codex_idle_minutes ?? process.env.ROUTINE_CODEX_IDLE_MINUTES ?? 30);
+  if (!(minutes > 0)) return false;
+  const st = readStateAt('brain', botRoot);
+  if (st.mode !== 'codex') return false;
+  if (codexBusy > 0 || hasInFlight || listPendingAt(botRoot).length > 0) return false;
+  const last = Math.max(Number(st.last_used_at) || 0, Number(st.changed_at) || 0);
+  if (Date.now() - last < minutes * 60_000) return false;
+  writeStateAt('brain', { mode: defaultBrainId(rawConfig), changed_at: Date.now(), auto_off_at: Date.now() }, botRoot);
+  const span = minutes >= 60 && minutes % 60 === 0 ? `${minutes / 60} 小时` : `${minutes} 分钟`;
+  const text = `好一阵（${span}）没用 GPT 了，已经自动切回默认大脑，省点 GPT 额度。要接着用就说「切到 GPT」。`;
+  console.log(`[切换大脑] ${span}没用 GPT，自动切回 Antigravity`);
+  appendLog(`AI回复(系统): ${text}`);
+  const to = config.authorized_user_id;
+  const token = readStateAt('forwarder', botRoot).last_context_token;
+  if (!to || !token) return true;
+  try {
+    if (pushRateLimiter) await pushRateLimiter.acquirePermission();
+    await sendWechatReply(to, token, text, config);
+  } catch (err) {
+    console.warn('[切换大脑] 自动切回的提醒没发出去:', err.message);
+  }
+  return true;
+}
+
+const UPGRADE_RE = /^\s*(\/upgrade|\/update|更新系统|系统更新|升级系统|检查更新|更新机器人|升级机器人|机器人更新)\s*$/i;
+const STATUS_RE = /^(咋样了?|怎么样了?|好了吗|好了没有?|好了么|好没好|进度(呢|如何|怎么样)?|还没好吗?|还要多久|要多久|多久|完成了吗|完成了没|弄好了吗|弄好了没|搞定了吗|搞定了没|搞定没|还在弄吗|到哪了|到哪一步了|在吗|在不在|还在线吗|在线吗|人呢|还在吗|有在吗|你还在吗|人还在吗)[\s啊呀呢吧嘛哈～~。.!！?？…]*$/;
+
+export async function handleCredentialTurn({ task, config, botRoot = process.cwd(), appendLog = () => {} }) {
+  const { from_user_id, message_text, context_token } = task;
+  const credential = parseCredentialCommand(message_text);
+  if (!credential) return false;
+  appendLog(`微信接收 (${from_user_id}): 设置凭证 ${credential.label}（内容不记录）`);
+  let reply;
+  if (!credential.skill || !credential.value) {
+    reply = `${credential.skill || !credential.label ? '' : `不认识「${credential.label}」。`}${credentialHelp()}`;
+  } else {
+    try {
+      saveSkillCredential(botRoot, credential);
+      reply = `已保存${credential.label}的凭证（只有${config.bot_name || '我'}自己能读，这条消息的内容不会记进聊天记录）。`
+        + (isInstalled(botRoot, credential.skill) ? '' : `${credential.label}技能还没装，要用的话跟我说一声"装上${credential.label}技能"。`);
+    } catch (err) {
+      reply = `凭证没有保存：${err.message}`;
+    }
+  }
+  console.log(`[设置凭证] ${credential.skill || '不认识的技能'}：${reply.startsWith('已保存') ? '已保存' : '没保存'}`);
+  if (context_token) await sendWechatReply(from_user_id, context_token, reply, config);
+  return true;
+}
+
+export async function handleSystemCommandTurn({
+  task,
+  config,
+  rawConfig,
+  botRoot = process.cwd(),
+  memoryReview = false,
+  managed = false,
+  requestWaitMs = 20_000,
+  coolingSeconds = 0,
+  backgroundTasks = new Map(),
+  appendLog = () => {},
+}) {
+  const { from_user_id, message_text, context_token } = task;
+  if (UPGRADE_RE.test(message_text)) {
+    const upgradeNotice = '⚙️ 微信里的一键升级已经关闭。需要更新时，请在服务器上更新代码后重启服务。';
+    if (from_user_id && context_token) await sendWechatReply(from_user_id, context_token, upgradeNotice, config);
+    console.log('[升级指令] 微信一键升级已关闭，已提示用户。');
+    return true;
+  }
+
+  const botsDir = path.dirname(botRoot);
+  const numbered = (config.digest_style || (memoryReview ? 'numbered' : 'plain')) !== 'plain';
+  let memoryCommand = (memoryReview || managed) && numbered ? parseMemoryCommand(message_text) : null;
+  let showBot = null;
+  if (memoryCommand?.name) {
+    showBot = resolveBotName(memoryCommand.name, botsDir, config, { botRoot, rawConfig, managed });
+    if (!showBot) memoryCommand = null;
+  } else if (memoryCommand?.type === 'show') {
+    showBot = path.basename(botRoot);
+  }
+
+  if (memoryCommand && managed) {
+    const id = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+    const file = path.join(botRoot, 'data', 'requests', `${id}.json`);
+    try {
+      cleanOldRequests(botRoot);
+      writeJsonAtomic(file, {
+        id,
+        type: memoryCommand.type,
+        bot: showBot,
+        items: memoryCommand.items,
+        scope: memoryCommand.scope,
+        from_user_id,
+        context_token,
+        at: Date.now(),
+      });
+      console.log(`[管理指令] ${memoryCommand.type === 'show' ? '查看改动' : '撤销'}：已交给管理服务`);
+      setTimeout(() => {
+        if (!fs.existsSync(file)) return;
+        fs.rmSync(file, { force: true });
+        sendWechatReply(from_user_id, context_token, '这条指令暂时没人处理（管理服务没在运行），管理员会收到告警。稍后再发一次试试。', config)
+          .catch((err) => console.error('[回复管理指令失败]:', err.message));
+      }, requestWaitMs).unref();
+    } catch (err) {
+      console.error('[管理指令转交失败]:', err.message);
+      if (from_user_id && context_token) {
+        await sendWechatReply(from_user_id, context_token, '这条指令没有转交成功，原因记在日志里了，稍后再试一次。', config);
+      }
+    }
+    return true;
+  }
+
+  if (memoryCommand) {
+    let reply;
+    try {
+      reply = memoryCommand.type === 'show'
+        ? showChanges({ botsDir, bot: showBot })
+        : undoItems(memoryCommand.items, { botsDir, scope: memoryCommand.scope });
+      console.log(`[记忆命令] ${memoryCommand.type === 'show' ? '查看改动' : '撤销'}：已处理`);
+    } catch (err) {
+      console.error('[记忆命令失败]:', err.message);
+      reply = '这条记忆命令没有执行成功，原因记在日志里了，稍后再试一次。';
+    }
+    if (from_user_id && context_token) await sendWechatReply(from_user_id, context_token, reply, config);
+    return true;
+  }
+
+  const hasBackground = backgroundTasks.size > 0;
+  if ((hasBackground || coolingSeconds > 0) && STATUS_RE.test(message_text.trim())) {
+    const userNickname = config.user_nickname || '主人';
+    const botName = config.bot_name || '小助理';
+    let statusReply;
+    if (coolingSeconds > 5) {
+      statusReply = `${userNickname}，在的在的！刚才发送较快触发了微信防频控保护，正在安全冷却中（预计还需 ${coolingSeconds} 秒），解冻后结果马上给您送达～`;
+    } else if (hasBackground) {
+      const minutes = Math.max(1, Math.round((Date.now() - Math.min(...backgroundTasks.values())) / 60000));
+      const status = backgroundTasks.size > 1
+        ? `还有 ${backgroundTasks.size} 个任务在后台全力整理中，最早的那个已经进行约 ${minutes} 分钟了`
+        : `刚才那个任务还在后台全力整理中，已经进行约 ${minutes} 分钟了`;
+      statusReply = `${userNickname}，在的在的！${status}，好了【${botName}】马上发您～`;
+    } else {
+      statusReply = `${userNickname}，在的在的！【${botName}】时刻在线，随时准备为您效劳～`;
+    }
+    console.log('[状态询问]: 直接温和回复当前状态，不调用智能体');
+    if (from_user_id && context_token) await sendWechatReply(from_user_id, context_token, statusReply, config);
+    appendLog(`AI回复(状态): ${statusReply}`);
+    return true;
+  }
+
+  return false;
+}

@@ -1,10 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { sendWechatTyping, loadConfig, loadRuntimeState } from '../wechat_reply.js';
-import { hasMediaDownloading } from '../inbox.js';
+import { sendWechatTyping, loadConfig, loadRuntimeState, saveRuntimeState } from '../wechat_reply.js';
+import { claimInbox, finishInbox, failInbox, messageIdFromFileName, hasMediaDownloading } from '../inbox.js';
+import { raiseAlert } from '../alert.js';
 import { parseCredentialCommand } from '../skills.js';
 import { parseMemoryCommand } from '../memory_history.js';
-import { menuPick } from '../brain_menu.js';
+import { parseBrainCommand, isMenuPick } from './commands.js';
 
 const MERGE_MAX_WAIT_MS = 20_000;
 const MERGE_MAX_MESSAGES = 10;
@@ -16,44 +17,13 @@ export const UPGRADE_COMMAND = /^\s*(\/upgrade|\/update|更新系统|系统更�
 export const STATUS_QUESTION = /^(咋样了?|怎么样了?|好了吗|好了没有?|好了么|好没好|进度(呢|如何|怎么样)?|还没好吗?|还要多久|要多久|多久|完成了吗|完成了没|弄好了吗|弄好了没|搞定了吗|搞定了没|搞定没|还在弄吗|到哪了|到哪一步了|在吗|在不在|还在线吗|在线吗|人呢|还在吗|有在吗|你还在吗|人还在吗)[\s啊呀呢吧嘛哈～~。.!！?？…]*$/;
 export const IMAGE_ONLY_PREFIX = '请查看并详细分析用户在微信发送的这张图片: ';
 
-function parseBrainCommandLocal(text) {
-  const raw = String(text || '').trim();
-  const named = raw.replace(/^[@＠]?[^\s，,：:。.!！?？]{1,6}[，,：:\s]+/, '');
-  for (const t of named === raw ? [raw] : [raw, named]) {
-    const c = t.replace(/[\s。.!！~～?？]+$/u, '');
-    if (/^(大脑|查大脑|看大脑|切换大脑)$/.test(c)) return { kind: 'brain_menu' };
-    if (/^(模型|查模型|看模型|切模型|换模型|有哪些模型)$/.test(c)) return { kind: 'model_menu' };
-    if (/^(查|看|切|换)?\s*(gpt|codex)\s*的?\s*模型$|^(gpt|codex)\s*有哪些模型$/i.test(c)) return { kind: 'gpt_model_menu' };
-    if (/^(查|看|切|换)?\s*(agy|antigravity)\s*的?\s*模型$|^(agy|antigravity)\s*有哪些模型$/i.test(c)) return { kind: 'agy_model_menu' };
-    if (/^(查|看|切|换|改)?\s*((gpt|codex)\s*的?\s*)?(推理(强度)?|思考强度)$/i.test(c)) return { kind: 'effort_menu' };
-    if (/^(切回默认|恢复默认|恢复默认模型|用默认模型)$/.test(c)) return { kind: 'reset' };
-    if (/^(((切到|切换到|换成|改用)\s*(gpt|codex)|(用|换|调用|切|切换|开)\s*gpt)(\s*模式)?|gpt\s*模式)$/i.test(c)) return { kind: 'on' };
-    if (/^(切回来|切回去|换回来|退出\s*gpt(\s*模式)?|(用|换|切|切到|切换|切换到|换成|改用)\s*agy|用默认大脑)$/i.test(c)) return { kind: 'off' };
-    if (/^(查(一下|下|看|询)?|看(一下|下)?)?\s*(我的?\s*)?((gpt|codex|agy|antigravity|大脑|两边|两个大脑)\s*的?\s*)?(额度|用量|余量|配额)(还剩多少|还有多少|剩多少|怎么样|多少|情况)?$/i.test(c)) return { kind: 'quota' };
-    if (/^(用|让|请|叫|调用|切换到|切换|切到|切|换成|换|改用|开)?\s*gpt\s*[，,:：]?\s*\S/i.test(t)) return { kind: 'once' };
-  }
-  return null;
-}
-
-function isMenuPickLocal(text, botRoot = process.cwd()) {
-  try {
-    if (path.resolve(botRoot) === path.resolve(process.cwd())) {
-      return Boolean(menuPick(text, loadRuntimeState('brain')));
-    }
-    const brainState = JSON.parse(fs.readFileSync(path.join(botRoot, 'data', 'state', 'brain.json'), 'utf-8'));
-    return Boolean(menuPick(text, brainState));
-  } catch {
-    return false;
-  }
-}
-
 export function isInstantMessage(text, { hasBackground = false, coolingSeconds = 0, botRoot = process.cwd() } = {}) {
   const t = String(text || '').trim();
   if (RESET_COMMAND.test(t) || UPGRADE_COMMAND.test(t)) return true;
   if (STATUS_QUESTION.test(t) && (hasBackground || coolingSeconds > 0)) return true;
-  const cmd = parseBrainCommandLocal(t);
+  const cmd = parseBrainCommand(t);
   if (cmd && cmd.kind !== 'once') return true;
-  if (isMenuPickLocal(t, botRoot)) return true;
+  if (isMenuPick(t, botRoot)) return true;
   try {
     if (parseCredentialCommand(t) || parseMemoryCommand(t)) return true;
   } catch {}
@@ -179,4 +149,39 @@ export function waitForBatch(batch, onWake = null) {
     if (onWake) onWake();
   }, batch.waitMs + 20);
   return pumpWakeTimer;
+}
+
+export function isMessageHandled(messageId) {
+  return (loadRuntimeState('routine').recent_handled_ids || []).includes(messageId);
+}
+
+export function rememberMessageHandled(messageId) {
+  const handled = loadRuntimeState('routine').recent_handled_ids || [];
+  if (!handled.includes(messageId)) {
+    saveRuntimeState('routine', { recent_handled_ids: [...handled, messageId].slice(-500) });
+  }
+}
+
+export function claimBatchFiles(files, skipped = new Set()) {
+  const claimed = [];
+  for (const fileName of files) {
+    const messageId = messageIdFromFileName(fileName);
+    let claimedPath = null;
+    try {
+      claimedPath = claimInbox(fileName);
+      const task = JSON.parse(fs.readFileSync(claimedPath, 'utf-8'));
+      if (isMessageHandled(messageId)) {
+        console.log(`[去重] 消息 ${messageId} 已经处理过，跳过。`);
+        finishInbox(claimedPath);
+        continue;
+      }
+      claimed.push({ messageId, claimedPath, task });
+    } catch (err) {
+      console.error(`[收件箱] 无法读取 ${fileName}，移到 failed/:`, err.message);
+      skipped.add(fileName);
+      try { failInbox(fileName, claimedPath ? 'processing' : 'pending'); } catch {}
+      raiseAlert('message_failed', `收件箱里有一条消息文件读不出来（${fileName}），已移到 failed/`);
+    }
+  }
+  return claimed;
 }
