@@ -8,10 +8,10 @@ import {
   MAX_CREDENTIAL_READ_BYTES,
   addBot,
   discoverHomes,
-  getStatus,
   listAuth,
   logoutAuth,
   runDoctor,
+  setBotBrains,
   syncAuth,
 } from '../core/auth_admin.js';
 import { createSandboxEnv } from './helpers/sandbox_env.mjs';
@@ -20,6 +20,7 @@ const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..
 const CLAWBOT_BIN = path.join(REPO_ROOT, 'bin', 'clawbot.js');
 const NEW_BOT_SH = path.join(REPO_ROOT, 'scripts', 'new_bot.sh');
 const INSTALL_SANDBOX_SH = path.join(REPO_ROOT, 'deploy', 'sandbox', 'install_sandbox.sh');
+const IS_ROOT = typeof process.getuid === 'function' && process.getuid() === 0;
 
 function createFixtureLayout(sandbox) {
   const repoDir = path.join(sandbox.tmpDir, 'repo');
@@ -30,6 +31,7 @@ function createFixtureLayout(sandbox) {
   const homeBaseDir = path.join(sandbox.tmpDir, 'var-lib-clawbot-home');
   const systemHomeDir = path.join(sandbox.tmpDir, 'system-home');
   const systemdDir = path.join(sandbox.tmpDir, 'etc-systemd-system');
+  const sharedAuthDir = path.join(sandbox.tmpDir, 'var-lib-clawbot-auth');
   const sandboxConfPath = path.join(sandbox.tmpDir, 'etc-clawbot', 'sandbox.conf');
 
   fs.mkdirSync(starterDir, { recursive: true });
@@ -53,6 +55,8 @@ function createFixtureLayout(sandbox) {
       CLAWBOT_HOMEBASE: homeBaseDir,
       CLAWBOT_SYSTEM_HOME: systemHomeDir,
       CLAWBOT_SYSTEMD_DIR: systemdDir,
+      CLAWBOT_SHARED_AUTH_DIR: sharedAuthDir,
+      ...(IS_ROOT ? { CLAWBOT_AUTH_GROUP: 'root' } : {}),
       ...extra,
     });
 
@@ -66,6 +70,7 @@ function createFixtureLayout(sandbox) {
     homeBaseDir,
     systemHomeDir,
     systemdDir,
+    sharedAuthDir,
     paths: {
       repoDir,
       botsDir,
@@ -74,18 +79,19 @@ function createFixtureLayout(sandbox) {
       homeBaseDir,
       systemHomeDir,
       systemdDir,
+      sharedAuthDir,
     },
     cliEnv,
   };
 }
 
-function findFilesNamed(rootDir, targetName, acc = []) {
+function findRegularFilesNamed(rootDir, targetName, acc = []) {
   if (!fs.existsSync(rootDir)) return acc;
   for (const entry of fs.readdirSync(rootDir, { withFileTypes: true })) {
     const fullPath = path.join(rootDir, entry.name);
     if (entry.isSymbolicLink()) continue;
     if (entry.isDirectory()) {
-      findFilesNamed(fullPath, targetName, acc);
+      findRegularFilesNamed(fullPath, targetName, acc);
     } else if (entry.isFile() && entry.name === targetName) {
       acc.push(fullPath);
     }
@@ -93,7 +99,21 @@ function findFilesNamed(rootDir, targetName, acc = []) {
   return acc;
 }
 
-test('addBot defaults first bot to admin with owner_bot, subsequent bots to user with 0640 config, and stays idempotent', async () => {
+function findEntriesNamed(rootDir, targetName, acc = []) {
+  if (!fs.existsSync(rootDir)) return acc;
+  for (const entry of fs.readdirSync(rootDir, { withFileTypes: true })) {
+    const fullPath = path.join(rootDir, entry.name);
+    if (entry.name === targetName && (entry.isFile() || entry.isSymbolicLink())) {
+      acc.push(fullPath);
+    }
+    if (!entry.isSymbolicLink() && entry.isDirectory()) {
+      findEntriesNamed(fullPath, targetName, acc);
+    }
+  }
+  return acc;
+}
+
+test('addBot defaults allowed_brains role-independently and clawbot bot brains toggles brains across admin and user bots', async () => {
   const sandbox = createSandboxEnv();
   try {
     const fx = createFixtureLayout(sandbox);
@@ -113,7 +133,7 @@ test('addBot defaults first bot to admin with owner_bot, subsequent bots to user
     assert.equal(first.isOwnerBot, true);
     assert.equal(first.port, 18888);
     assert.equal(first.defaultBrain, 'agy');
-    assert.deepEqual(first.allowedBrains, ['agy', 'codex']);
+    assert.deepEqual(first.allowedBrains, ['agy']);
     assert.equal(first.configMode, '0600');
     assert.equal(first.botDirMode, '0700');
 
@@ -135,9 +155,64 @@ test('addBot defaults first bot to admin with owner_bot, subsequent bots to user
     assert.deepEqual(second.allowedBrains, ['agy']);
     assert.equal(second.configMode, '0640');
 
-    if (typeof process.getuid === 'function' && process.getuid() === 0) {
-      const locked = addBot({
+    const enabledRaw = execFileSync(
+      process.execPath,
+      [CLAWBOT_BIN, 'bot', 'brains', 'family-bot', '--enable', 'codex', '--json'],
+      { env: fx.cliEnv(), encoding: 'utf8' },
+    );
+    const enabled = JSON.parse(enabledRaw);
+    assert.equal(enabled.role, 'user');
+    assert.equal(enabled.defaultBrain, 'agy');
+    assert.deepEqual(enabled.allowedBrains, ['agy', 'codex']);
+    assert.equal(enabled.configMode, '0640');
+
+    const switchedDefaultRaw = execFileSync(
+      process.execPath,
+      [CLAWBOT_BIN, 'bot', 'brains', 'family-bot', '--default', 'codex', '--json'],
+      { env: fx.cliEnv(), encoding: 'utf8' },
+    );
+    const switchedDefault = JSON.parse(switchedDefaultRaw);
+    assert.equal(switchedDefault.defaultBrain, 'codex');
+    assert.deepEqual(switchedDefault.allowedBrains, ['agy', 'codex']);
+
+    const blockedDisable = spawnSync(
+      process.execPath,
+      [CLAWBOT_BIN, 'bot', 'brains', 'family-bot', '--disable', 'codex', '--json'],
+      { env: fx.cliEnv(), encoding: 'utf8' },
+    );
+    assert.equal(blockedDisable.status, 1);
+    assert.match(blockedDisable.stderr, /Cannot disable active default_brain "codex"/);
+
+    assert.throws(
+      () => setBotBrains({ name: 'family-bot', disable: 'codex', ...fx.paths }),
+      (err) => err.code === 'CANNOT_DISABLE_DEFAULT_BRAIN',
+    );
+
+    const disabledRaw = execFileSync(
+      process.execPath,
+      [CLAWBOT_BIN, 'bot', 'brains', 'family-bot', '--default', 'agy', '--disable', 'codex', '--json'],
+      { env: fx.cliEnv(), encoding: 'utf8' },
+    );
+    const disabled = JSON.parse(disabledRaw);
+    assert.equal(disabled.defaultBrain, 'agy');
+    assert.deepEqual(disabled.allowedBrains, ['agy']);
+    assert.equal(disabled.configMode, '0640');
+
+    const adminBrainsRaw = execFileSync(
+      process.execPath,
+      [CLAWBOT_BIN, 'bot', 'brains', 'admin-bot', '--set', 'agy,codex', '--default', 'codex', '--json'],
+      { env: fx.cliEnv(), encoding: 'utf8' },
+    );
+    const adminBrains = JSON.parse(adminBrainsRaw);
+    assert.equal(adminBrains.role, 'admin');
+    assert.equal(adminBrains.defaultBrain, 'codex');
+    assert.deepEqual(adminBrains.allowedBrains, ['agy', 'codex']);
+    assert.equal(adminBrains.configMode, '0600');
+
+    if (IS_ROOT) {
+      const locked = setBotBrains({
         name: 'family-bot',
+        enable: 'codex',
         ...fx.paths,
         uid: 0,
         userLookup: (u) => (u === 'clawbot-family-bot' ? { username: u, uid: 0, gid: 0, home: '' } : null),
@@ -159,6 +234,7 @@ test('addBot defaults first bot to admin with owner_bot, subsequent bots to user
     assert.equal(rerun.created, false);
     assert.equal(rerun.port, 18888);
     assert.equal(rerun.role, 'admin');
+    assert.deepEqual(rerun.allowedBrains, ['agy', 'codex']);
     assert.equal(fs.existsSync(path.join(first.botDir, 'topics.json')), true);
 
     const adminCfgAfter = JSON.parse(fs.readFileSync(first.configPath, 'utf8'));
@@ -166,20 +242,20 @@ test('addBot defaults first bot to admin with owner_bot, subsequent bots to user
     assert.equal(adminCfgAfter.bot_token, 'wx-bot-tok-2');
     assert.equal(adminCfgAfter.authorized_user_id, 'wx_user_001');
 
-    execFileSync('bash', [NEW_BOT_SH, 'guest-bot', '18895', '--role', 'user', '--allow-brains', 'agy'], {
+    execFileSync('bash', [NEW_BOT_SH, 'guest-bot', '18895', '--role', 'user', '--allow-brains', 'agy,codex'], {
       env: fx.cliEnv(),
       stdio: 'pipe',
     });
     const guestCfg = JSON.parse(fs.readFileSync(path.join(fx.botsDir, 'guest-bot', 'config.json'), 'utf8'));
     assert.equal(guestCfg.port, 18895);
     assert.equal(guestCfg.role, 'user');
-    assert.deepEqual(guestCfg.allowed_brains, ['agy']);
+    assert.deepEqual(guestCfg.allowed_brains, ['agy', 'codex']);
   } finally {
     await sandbox.cleanup();
   }
 });
 
-test('getStatus and runDoctor report roles, systemd isolation modes, and reject mixed-role shared-UID containers', async () => {
+test('getStatus and runDoctor report roles, isolation modes, shared-auth-drift warnings, and container UID checks', async () => {
   const sandbox = createSandboxEnv();
   try {
     const fx = createFixtureLayout(sandbox);
@@ -206,6 +282,7 @@ test('getStatus and runDoctor report roles, systemd isolation modes, and reject 
     });
     const status = JSON.parse(statusOut);
     assert.equal(status.ownerBot, 'admin-bot');
+    assert.equal(status.sharedAuthDir, fx.sharedAuthDir);
     assert.equal(status.bots.length, 2);
     assert.equal(status.bots[0].name, 'admin-bot');
     assert.equal(status.bots[0].role, 'admin');
@@ -228,6 +305,24 @@ test('getStatus and runDoctor report roles, systemd isolation modes, and reject 
       envPath: fx.cliEnv().PATH,
     });
     assert.equal(healthyDoctor.ok, true);
+    assert.equal(healthyDoctor.checks.find((c) => c.id === 'shared-auth-drift')?.status, 'ok');
+
+    const familyAgyDir = path.join(fx.homeBaseDir, 'family-bot', '.gemini', 'antigravity-cli');
+    const familyCodexDir = path.join(fx.homeBaseDir, 'family-bot', '.codex');
+    fs.mkdirSync(familyAgyDir, { recursive: true });
+    fs.mkdirSync(familyCodexDir, { recursive: true });
+    fs.writeFileSync(path.join(familyAgyDir, 'antigravity-oauth-token'), 'legacy-copied-token', { mode: 0o600 });
+    fs.symlinkSync(path.join(fx.sharedAuthDir, 'codex', 'missing-auth.json'), path.join(familyCodexDir, 'auth.json'));
+
+    const driftedDoctor = runDoctor({
+      ...fx.paths,
+      envPath: fx.cliEnv().PATH,
+    });
+    assert.equal(driftedDoctor.ok, true);
+    const driftCheck = driftedDoctor.checks.find((c) => c.id === 'shared-auth-drift');
+    assert.equal(driftCheck?.status, 'warn');
+    assert.match(driftCheck?.summary || '', /family-bot\/agy\(copied-file\)/);
+    assert.match(driftCheck?.summary || '', /family-bot\/codex\(broken-link\)/);
 
     const containerFail = spawnSync(process.execPath, [CLAWBOT_BIN, 'doctor', '--json'], {
       env: fx.cliEnv({ CLAWBOT_CONTAINER: '1' }),
@@ -250,7 +345,7 @@ test('getStatus and runDoctor report roles, systemd isolation modes, and reject 
   }
 });
 
-test('install_sandbox.sh plan assigns 10-root.conf only to admin-bot and 1G slice + InaccessiblePaths + manager to family-bot without mutating files', async () => {
+test('install_sandbox.sh plan configures clawbot-auth, SHARED_AUTH, SupplementaryGroups, 10-root.conf for admin-bot, and 1G slice for family-bot without mutating files', async () => {
   const sandbox = createSandboxEnv();
   try {
     const fx = createFixtureLayout(sandbox);
@@ -265,32 +360,42 @@ test('install_sandbox.sh plan assigns 10-root.conf only to admin-bot and 1G slic
         SELF_REPO_OVERRIDE: fx.repoDir,
         CONF: fx.sandboxConfPath,
         HOMEBASE: fx.homeBaseDir,
+        SHARED_AUTH: fx.sharedAuthDir,
+        AUTH_GROUP: 'clawbot-auth',
         ALERT_CONF: fx.alertConfigPath,
         SYSTEMD_DIR: fx.systemdDir,
       }),
       encoding: 'utf8',
     });
 
+    const escapedRepo = fx.repoDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const escapedSharedAuth = fx.sharedAuthDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
     assert.match(planOut, /\[admin-bot\] 角色 role=admin/);
     assert.match(planOut, /\[family-bot\] 角色 role=user/);
+    assert.match(planOut, /clawbot-auth/);
+    assert.match(planOut, new RegExp(escapedSharedAuth));
+    assert.match(planOut, /SupplementaryGroups=clawbot-auth/);
+    assert.match(planOut, new RegExp(`ReadWritePaths=.*${escapedSharedAuth}`));
     assert.match(planOut, /clawbot-\{routine,forwarder,scheduler\}@admin-bot\.service\.d\/10-root\.conf/);
     assert.doesNotMatch(planOut, /clawbot-\{routine,forwarder,scheduler\}@family-bot\.service\.d\/10-root\.conf/);
     assert.doesNotMatch(planOut, /clawbot-admin-bot\.slice\.d\/10-limits\.conf/);
     assert.match(planOut, /clawbot-family-bot\.slice\.d\/10-limits\.conf/);
-    assert.match(planOut, new RegExp(`InaccessiblePaths=.*-${fx.repoDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/bots/admin-bot`));
+    assert.match(planOut, new RegExp(`InaccessiblePaths=.*-${escapedRepo}/bots/admin-bot`));
     assert.match(planOut, /Environment=CLAWBOT_MEMORY_MODE=managed/);
     assert.match(planOut, /clawbot-manager\.service/);
-    assert.match(planOut, new RegExp(`ReadOnlyPaths=${fx.repoDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
-    assert.match(planOut, new RegExp(`ReadWritePaths=${fx.repoDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/bots`));
+    assert.match(planOut, new RegExp(`ReadOnlyPaths=${escapedRepo}`));
+    assert.match(planOut, new RegExp(`ReadWritePaths=${escapedRepo}/bots`));
 
     assert.deepEqual(fs.readdirSync(fx.systemdDir), []);
     assert.deepEqual(fs.readdirSync(fx.homeBaseDir), []);
+    assert.equal(fs.existsSync(fx.sharedAuthDir), false);
   } finally {
     await sandbox.cleanup();
   }
 });
 
-test('auth list masks >64KB tokens, auth sync enforces codex role gating, and auth logout is idempotent across sandbox and system homes', async () => {
+test('auth sync consolidates credentials into one shared physical file with symlinks across all homes, and auth logout unlinks bots or purges root + shared store idempotently', async () => {
   const sandbox = createSandboxEnv();
   try {
     const fx = createFixtureLayout(sandbox);
@@ -313,62 +418,161 @@ test('auth list masks >64KB tokens, auth sync enforces codex role gating, and au
     const familySystemHome = path.join(fx.systemHomeDir, 'clawbot-family-bot');
     const linkedSandboxHome = path.join(fx.homeBaseDir, 'linked-bot');
     const linkedSymlinkHome = path.join(fx.systemHomeDir, 'clawbot-linked-bot');
-    fs.mkdirSync(familySandboxHome, { recursive: true });
-    fs.mkdirSync(familySystemHome, { recursive: true });
+    fs.mkdirSync(path.join(familySandboxHome, '.gemini', 'antigravity-cli'), { recursive: true });
+    fs.mkdirSync(path.join(familySystemHome, '.gemini', 'antigravity-cli'), { recursive: true });
     fs.mkdirSync(linkedSandboxHome, { recursive: true });
     fs.symlinkSync(linkedSandboxHome, linkedSymlinkHome);
 
+    fs.writeFileSync(
+      path.join(familySandboxHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
+      'stale-copied-token-to-be-replaced',
+      { mode: 0o600 },
+    );
+    fs.symlinkSync(
+      path.join(fx.sharedAuthDir, 'agy', 'nonexistent-stale-target'),
+      path.join(familySystemHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
+    );
+
     const homes = discoverHomes(fx.paths);
-    const linkedEntries = homes.filter((h) => h.bot === 'linked-bot');
-    assert.equal(linkedEntries.length, 1);
-    assert.equal(linkedEntries[0].paths.length, 2);
-    const familyEntries = homes.filter((h) => h.bot === 'family-bot');
-    assert.equal(familyEntries.length, 2);
+    assert.equal(homes.filter((h) => h.bot === 'linked-bot').length, 1);
+    assert.equal(homes.filter((h) => h.bot === 'family-bot').length, 2);
 
     const initialList = listAuth(fx.paths);
-    const serializedList = JSON.stringify(initialList);
-    assert.equal(serializedList.includes(secretMarker), false);
-    const rootEntry = initialList.homes.find((h) => h.kind === 'root');
-    assert.equal(rootEntry.slots.agy.primary.present, true);
-    assert.equal(rootEntry.slots.agy.primary.bytesRead, MAX_CREDENTIAL_READ_BYTES);
-    assert.equal(rootEntry.slots.agy.primary.truncated, true);
+    assert.equal(JSON.stringify(initialList).includes(secretMarker), false);
+    const initialRoot = initialList.homes.find((h) => h.kind === 'root');
+    assert.equal(initialRoot.slots.agy.primary.present, true);
+    assert.equal(initialRoot.slots.agy.primary.linkState, 'copied-file');
+    assert.equal(initialRoot.slots.agy.primary.bytesRead, MAX_CREDENTIAL_READ_BYTES);
+    assert.equal(initialRoot.slots.agy.primary.truncated, true);
 
-    const agySync = syncAuth({
-      brain: 'agy',
-      all: true,
+    execFileSync(
+      process.execPath,
+      [CLAWBOT_BIN, 'auth', 'sync', '--brain', 'agy', '--all', '--json'],
+      { env: fx.cliEnv(), encoding: 'utf8' },
+    );
+    execFileSync(
+      process.execPath,
+      [CLAWBOT_BIN, 'auth', 'sync', '--brain', 'codex', '--all', '--json'],
+      { env: fx.cliEnv(), encoding: 'utf8' },
+    );
+
+    const canonicalAgy = path.join(fx.sharedAuthDir, 'agy', 'antigravity-oauth-token');
+    const canonicalCodex = path.join(fx.sharedAuthDir, 'codex', 'auth.json');
+    const canonicalSettings = path.join(fx.sharedAuthDir, 'agy', 'settings.json');
+    const canonicalToml = path.join(fx.sharedAuthDir, 'codex', 'config.toml');
+
+    assert.deepEqual(findRegularFilesNamed(sandbox.tmpDir, 'antigravity-oauth-token'), [canonicalAgy]);
+    assert.deepEqual(findRegularFilesNamed(sandbox.tmpDir, 'auth.json'), [canonicalCodex]);
+    assert.deepEqual(findRegularFilesNamed(sandbox.tmpDir, 'settings.json'), [canonicalSettings]);
+    assert.deepEqual(findRegularFilesNamed(sandbox.tmpDir, 'config.toml'), [canonicalToml]);
+
+    const expectedSharedFileMode = IS_ROOT ? '0660' : '0600';
+    const expectedSharedDirMode = IS_ROOT ? '2770' : '0700';
+    assert.equal((fs.lstatSync(canonicalAgy).mode & 0o7777).toString(8).padStart(4, '0'), expectedSharedFileMode);
+    assert.equal((fs.lstatSync(canonicalCodex).mode & 0o7777).toString(8).padStart(4, '0'), expectedSharedFileMode);
+    assert.equal(
+      (fs.lstatSync(path.join(fx.sharedAuthDir, 'agy')).mode & 0o7777).toString(8).padStart(4, '0'),
+      expectedSharedDirMode,
+    );
+
+    const allHomeDirs = [
+      fx.rootHome,
+      familySandboxHome,
+      familySystemHome,
+      linkedSandboxHome,
+      linkedSymlinkHome,
+    ];
+    for (const homeDir of allHomeDirs) {
+      const agySlot = path.join(homeDir, '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
+      const codexSlot = path.join(homeDir, '.codex', 'auth.json');
+      assert.equal(fs.lstatSync(agySlot).isSymbolicLink(), true);
+      assert.equal(fs.lstatSync(codexSlot).isSymbolicLink(), true);
+      assert.equal(fs.realpathSync(agySlot), fs.realpathSync(canonicalAgy));
+      assert.equal(fs.realpathSync(codexSlot), fs.realpathSync(canonicalCodex));
+    }
+
+    const syncedList = listAuth(fx.paths);
+    assert.equal(syncedList.sharedStore.path, fx.sharedAuthDir);
+    assert.equal(syncedList.sharedStore.slots.agy.primary.present, true);
+    assert.equal(syncedList.sharedStore.slots.codex.primary.present, true);
+    for (const home of syncedList.homes) {
+      assert.equal(home.slots.agy.primary.linkState, 'shared-link');
+      assert.equal(home.slots.codex.primary.linkState, 'shared-link');
+      assert.equal(home.slots.agy.primary.fingerprint, syncedList.sharedStore.slots.agy.primary.fingerprint);
+      assert.equal(home.slots.codex.primary.fingerprint, syncedList.sharedStore.slots.codex.primary.fingerprint);
+    }
+
+    const postSyncDoctor = runDoctor({ ...fx.paths, envPath: fx.cliEnv().PATH });
+    assert.equal(postSyncDoctor.checks.find((c) => c.id === 'shared-auth-drift')?.status, 'ok');
+
+    const fallbackNoGroup = syncAuth({
+      brain: 'codex',
+      bot: 'family-bot',
       ...fx.paths,
+      groupLookup: () => null,
     });
-    assert.equal(agySync.synced.some((s) => s.bot === 'family-bot'), true);
-    assert.equal(
-      fs.existsSync(path.join(familySandboxHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token')),
-      true,
-    );
-    assert.equal(
-      fs.existsSync(path.join(familySystemHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token')),
-      true,
-    );
+    assert.equal(fallbackNoGroup.sharedFiles.codex[0].modeOctal, '0600');
 
-    const codexGated = syncAuth({
+    const rootCodexSlot = path.join(fx.rootHome, '.codex', 'auth.json');
+    fs.unlinkSync(rootCodexSlot);
+    const refreshedRootCodex = '{"key":"REFRESHED_FROM_ROOT_LOGIN"}\n';
+    fs.writeFileSync(rootCodexSlot, refreshedRootCodex, { mode: 0o600 });
+    const futureTime = new Date(Date.now() + 10000);
+    fs.utimesSync(rootCodexSlot, futureTime, futureTime);
+
+    syncAuth({
       brain: 'codex',
       all: true,
       ...fx.paths,
     });
+    assert.equal(fs.lstatSync(rootCodexSlot).isSymbolicLink(), true);
+    assert.equal(fs.readFileSync(canonicalCodex, 'utf8'), refreshedRootCodex);
+    assert.deepEqual(findRegularFilesNamed(sandbox.tmpDir, 'auth.json'), [canonicalCodex]);
+
+    const externalFromHome = path.join(sandbox.tmpDir, 'external-source-home');
+    fs.mkdirSync(path.join(externalFromHome, '.codex'), { recursive: true });
+    const importedCodex = '{"key":"IMPORTED_FROM_EXPLICIT_HOME"}\n';
+    fs.writeFileSync(path.join(externalFromHome, '.codex', 'auth.json'), importedCodex, { mode: 0o600 });
+
+    execFileSync(
+      process.execPath,
+      [CLAWBOT_BIN, 'auth', 'sync', '--brain', 'codex', '--all', '--from', externalFromHome, '--json'],
+      { env: fx.cliEnv(), encoding: 'utf8' },
+    );
+    assert.equal(fs.readFileSync(canonicalCodex, 'utf8'), importedCodex);
+    assert.equal(fs.readFileSync(path.join(familySandboxHome, '.codex', 'auth.json'), 'utf8'), importedCodex);
+    assert.deepEqual(
+      findRegularFilesNamed(sandbox.tmpDir, 'auth.json').sort(),
+      [canonicalCodex, path.join(externalFromHome, '.codex', 'auth.json')].sort(),
+    );
+    fs.rmSync(externalFromHome, { recursive: true, force: true });
+
+    const botsOnlyLogoutRaw = execFileSync(
+      process.execPath,
+      [CLAWBOT_BIN, 'auth', 'logout', '--brain', 'agy', '--all', '--json'],
+      { env: fx.cliEnv(), encoding: 'utf8' },
+    );
+    const botsOnlyLogout = JSON.parse(botsOnlyLogoutRaw);
+    assert.equal(botsOnlyLogout.removedFiles.length, 3);
+    assert.equal(fs.existsSync(canonicalAgy), true);
     assert.equal(
-      codexGated.skipped.some((s) => s.bot === 'family-bot' && s.reason === 'brain-not-allowed'),
+      fs.lstatSync(path.join(fx.rootHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token')).isSymbolicLink(),
       true,
     );
-    assert.equal(fs.existsSync(path.join(familySandboxHome, '.codex', 'auth.json')), false);
+    assert.equal(
+      fs.existsSync(path.join(fx.rootHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token')),
+      true,
+    );
+    for (const botHome of [familySandboxHome, familySystemHome, linkedSandboxHome]) {
+      const slot = path.join(botHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
+      assert.throws(() => fs.lstatSync(slot), { code: 'ENOENT' });
+    }
 
-    const codexForced = syncAuth({
-      brain: 'codex',
-      all: true,
-      forceAllRoles: true,
-      ...fx.paths,
-    });
-    assert.equal(codexForced.synced.some((s) => s.bot === 'family-bot'), true);
-    assert.equal(fs.existsSync(path.join(familySandboxHome, '.codex', 'auth.json')), true);
-    assert.equal(fs.existsSync(path.join(familySystemHome, '.codex', 'auth.json')), true);
-    assert.equal(fs.existsSync(path.join(linkedSandboxHome, '.codex', 'auth.json')), true);
+    execFileSync(
+      process.execPath,
+      [CLAWBOT_BIN, 'auth', 'sync', '--brain', 'agy', '--all', '--json'],
+      { env: fx.cliEnv(), encoding: 'utf8' },
+    );
 
     const procCheck = logoutAuth({
       brain: 'agy',
@@ -382,28 +586,25 @@ test('auth list masks >64KB tokens, auth sync enforces codex role gating, and au
     assert.equal(procCheck.lingeringProcesses.length, 1);
     assert.equal(procCheck.lingeringProcesses[0].matcher, 'language_server');
 
-    const firstLogoutRaw = execFileSync(
+    const fullLogoutRaw = execFileSync(
       process.execPath,
       [CLAWBOT_BIN, 'auth', 'logout', '--brain', 'agy', '--all', '--include-root', '--json'],
       { env: fx.cliEnv(), encoding: 'utf8' },
     );
-    const firstLogout = JSON.parse(firstLogoutRaw);
-    assert.equal(firstLogout.removedFiles.length, 3);
+    const fullLogout = JSON.parse(fullLogoutRaw);
+    assert.equal(fullLogout.removedFiles.length, 4);
 
-    const secondLogoutRaw = execFileSync(
+    const secondFullLogoutRaw = execFileSync(
       process.execPath,
       [CLAWBOT_BIN, 'auth', 'logout', '--brain', 'agy', '--all', '--include-root', '--json'],
       { env: fx.cliEnv(), encoding: 'utf8' },
     );
-    const secondLogout = JSON.parse(secondLogoutRaw);
-    assert.equal(secondLogout.removedFiles.length, 0);
-    assert.equal(secondLogout.alreadyAbsent.length >= 4, true);
+    const secondFullLogout = JSON.parse(secondFullLogoutRaw);
+    assert.equal(secondFullLogout.removedFiles.length, 0);
+    assert.equal(secondFullLogout.alreadyAbsent.length >= 5, true);
 
-    const remainingAgyTokens = findFilesNamed(sandbox.tmpDir, 'antigravity-oauth-token');
-    assert.deepEqual(remainingAgyTokens, []);
-
-    const remainingCodexTokens = findFilesNamed(sandbox.tmpDir, 'auth.json');
-    assert.equal(remainingCodexTokens.length, 4);
+    assert.deepEqual(findEntriesNamed(sandbox.tmpDir, 'antigravity-oauth-token'), []);
+    assert.deepEqual(findRegularFilesNamed(sandbox.tmpDir, 'auth.json'), [canonicalCodex]);
 
     const postLogoutListText = execFileSync(process.execPath, [CLAWBOT_BIN, 'auth', 'list'], {
       env: fx.cliEnv(),
