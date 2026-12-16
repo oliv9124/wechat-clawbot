@@ -8,12 +8,12 @@ echo "   WeChat ClawBot：检查环境并安装依赖"
 echo "========================================================="
 
 if ! command -v node >/dev/null 2>&1; then
-  echo "❌ 没找到 Node.js，请先安装 Node.js 18 以上（推荐 22）：https://nodejs.org"
+  echo "❌ 没找到 Node.js，请先安装 Node.js 20 以上（推荐 22）：https://nodejs.org"
   exit 1
 fi
 major=$(node -p 'process.versions.node.split(".")[0]')
-if [ "$major" -lt 18 ]; then
-  echo "❌ Node.js 版本太旧（$(node -v)），需要 18 以上"
+if [ "$major" -lt 20 ]; then
+  echo "❌ Node.js 版本太旧（$(node -v)），需要 20 以上"
   exit 1
 fi
 echo "✅ Node.js $(node -v)"
@@ -39,21 +39,24 @@ else
 fi
 command -v python3 >/dev/null 2>&1 || echo "⚠️ 没找到 python3：短视频下载和文案提取用不了（建议 Python 3.10+）"
 command -v ffmpeg >/dev/null 2>&1 || echo "⚠️ 没找到 ffmpeg：视频卡片的封面和时长用不了。安装：sudo apt install -y ffmpeg 或 brew install ffmpeg"
-[ "$(id -u)" = 0 ] && echo "⚠️ 正在用 root 运行：建议换成普通账号，智能体会以运行它的账号的权限执行命令"
+[ "$(id -u)" = 0 ] && echo "⚠️ 正在用 root 运行：多用户部署请配合 deploy/sandbox/install_sandbox.sh 启用管理员/低权限沙箱分层"
 
 echo ""
 echo "📦 安装 core/ 的依赖"
 (cd "$DIR/core" && npm install --no-audit --no-fund)
 
 echo ""
-bash "$DIR/scripts/new_bot.sh" starter-bot
+node "$DIR/bin/clawbot.js" bot add starter-bot
 
 echo ""
 echo "========================================================="
-echo "🎉 准备好了，接下来："
+echo "🎉 准备好了，接下来（可用统一命令 node bin/clawbot.js 或 npm link 后的 clawbot）："
 echo "1. 扫码绑定微信："
-echo "     cd $DIR/bots/starter-bot && node ../../core/login.js"
+echo "     $DIR/bin/clawbot.js login starter-bot"
 echo "2. 在手机微信的 ClawBot 对话里随便发一句话，激活会话"
-echo "3. 启动：./start.sh"
-echo "可选：告警监控  pm2 start $DIR/ecosystem.monitor.cjs && pm2 save"
+echo "3. 启动并查看状态："
+echo "     $DIR/bin/clawbot.js start starter-bot"
+echo "     $DIR/bin/clawbot.js status"
+echo "可选：体检与凭证核查  $DIR/bin/clawbot.js doctor && $DIR/bin/clawbot.js auth list"
+echo "可选：告警监控        pm2 start $DIR/ecosystem.monitor.cjs && pm2 save"
 echo "========================================================="
