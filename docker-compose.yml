@@ -1,0 +1,76 @@
+services:
+  clawbot-init:
+    image: ${CLAWBOT_IMAGE:-wechat-clawbot:latest}
+    build:
+      context: .
+      target: production
+    user: "0:0"
+    restart: "no"
+    environment:
+      BOT_NAME: ${BOT_NAME:-starter-bot}
+    entrypoint:
+      - sh
+      - -ceu
+      - |
+        mkdir -p "/app/bots/$${BOT_NAME}" /home/clawbot/.local/bin /var/lib/clawbot/auth
+        chown 1000:1000 "/app/bots/$${BOT_NAME}" /home/clawbot /home/clawbot/.local /home/clawbot/.local/bin /var/lib/clawbot/auth 2>/dev/null || true
+        find "/app/bots/$${BOT_NAME}" /home/clawbot /var/lib/clawbot/auth -mindepth 1 ! -user 1000 -exec chown -h 1000:1000 {} + 2>/dev/null || true
+    volumes:
+      - ./bots/${BOT_NAME:-starter-bot}:/app/bots/${BOT_NAME:-starter-bot}
+      - ./homes/${BOT_NAME:-starter-bot}:/home/clawbot
+      - ./shared-auth:/var/lib/clawbot/auth
+
+  clawbot:
+    image: ${CLAWBOT_IMAGE:-wechat-clawbot:latest}
+    build:
+      context: .
+      target: production
+    restart: unless-stopped
+    stop_grace_period: 5s
+    depends_on:
+      clawbot-init:
+        condition: service_completed_successfully
+    environment:
+      BOT_NAME: ${BOT_NAME:-starter-bot}
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      # Isolate one bot per container. Never mount the parent ./bots directory.
+      - ./bots/${BOT_NAME:-starter-bot}:/app/bots/${BOT_NAME:-starter-bot}
+      - ./homes/${BOT_NAME:-starter-bot}:/home/clawbot
+      - ./shared-auth:/var/lib/clawbot/auth
+
+  # Multi-bot deployment example: run each additional bot in its own container
+  # with isolated bot and home volumes while sharing ./shared-auth for CLI symlink auth.
+  #
+  # family-bot-init:
+  #   image: ${CLAWBOT_IMAGE:-wechat-clawbot:latest}
+  #   user: "0:0"
+  #   restart: "no"
+  #   environment:
+  #     BOT_NAME: family-bot
+  #   entrypoint:
+  #     - sh
+  #     - -ceu
+  #     - |
+  #       mkdir -p /app/bots/family-bot /home/clawbot/.local/bin /var/lib/clawbot/auth
+  #       chown -R 1000:1000 /app/bots/family-bot /home/clawbot /var/lib/clawbot/auth 2>/dev/null || true
+  #   volumes:
+  #     - ./bots/family-bot:/app/bots/family-bot
+  #     - ./homes/family-bot:/home/clawbot
+  #     - ./shared-auth:/var/lib/clawbot/auth
+  #
+  # family-bot:
+  #   image: ${CLAWBOT_IMAGE:-wechat-clawbot:latest}
+  #   restart: unless-stopped
+  #   stop_grace_period: 5s
+  #   depends_on:
+  #     family-bot-init:
+  #       condition: service_completed_successfully
+  #   environment:
+  #     BOT_NAME: family-bot
+  #     BOT_ROLE: user
+  #     TZ: ${TZ:-Asia/Shanghai}
+  #   volumes:
+  #     - ./bots/family-bot:/app/bots/family-bot
+  #     - ./homes/family-bot:/home/clawbot
+  #     - ./shared-auth:/var/lib/clawbot/auth
