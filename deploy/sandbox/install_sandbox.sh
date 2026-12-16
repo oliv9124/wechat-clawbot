@@ -1,7 +1,8 @@
 #!/bin/bash
 # 沙箱运行（推荐，prepare/switch 需要 root）：
-#   - role=user 机器人：每个机器人一个低权限系统账号 clawbot-<bot>，由 systemd 沙箱托管（1G slice、InaccessiblePaths 隐藏管理员目录、config.json 0640 root:clawbot-<bot>）。
+#   - role=user 机器人：每个机器人一个低权限系统账号 clawbot-<bot>，加入共享凭证组 clawbot-auth，由 systemd 沙箱托管（1G slice、InaccessiblePaths 隐藏管理员目录、config.json 0640 root:clawbot-<bot>）。
 #   - role=admin 机器人：安装 10-root.conf（由 deploy/sandbox/root-override.conf 渲染），运行在 root 下，代码目录只读、bots 目录可写，不受 1G slice 限制；与 user 机器人并存时启用 clawbot-manager.service（CLAWBOT_MEMORY_MODE=managed）。
+#   - CLI 凭证零副本共享：agy / codex 凭证只存一份在 SHARED_AUTH（默认 /var/lib/clawbot/auth/<brain>/，0660 root:clawbot-auth），/root 与各沙箱家目录全部使用软链接指向同一物理文件。
 #
 # 用法（在程序目录里）：
 #   bash deploy/sandbox/install_sandbox.sh plan [机器人...]      只检查、列出每一步要做什么，什么都不改（默认）
@@ -9,13 +10,15 @@
 #   bash deploy/sandbox/install_sandbox.sh switch <机器人>...     等它空闲，从 PM2 切到 systemd（按 admin/user 分层）
 #   bash deploy/sandbox/install_sandbox.sh check <机器人>...      在运行中的服务/沙箱里验证，什么都不改
 #   bash deploy/sandbox/install_sandbox.sh rollback <机器人>...   退回原来的跑法（PM2，原来的账号）
-#   bash deploy/sandbox/install_sandbox.sh sync-login [机器人...] agy 登录失效、在源账号重新登录后，把新登录同步给沙箱里的机器人
+#   bash deploy/sandbox/install_sandbox.sh sync-login [机器人...] agy 重新登录后，更新共享凭证库并确保各家目录软链接一致
 #
 # 本机设置写在 /etc/clawbot/sandbox.conf（可选，shell 变量格式），比如：
 #   ADMIN_BOTS="admin-bot"                               # 显式指定管理员实例（也会自动识别 config.json role=admin 与 alert.json owner_bot）
+#   SHARED_AUTH=/var/lib/clawbot/auth                    # CLI 唯一共享凭证目录（agy / codex）
+#   AUTH_GROUP=clawbot-auth                              # 共享凭证系统组（各沙箱账号通过 SupplementaryGroups 访问）
 #   HIDE="-/var/lib/docker -/www -/srv/other-project"    # 这台服务器上别的项目：沙箱里完全看不到（- 开头表示不存在就跳过）
 #   MEM=1G  CPU=100%  TASKS=300                          # 每个 user 机器人（3 个服务加它调用的智能体、脚本）合计的上限
-#   AGY_FROM=/root                                       # 从哪个家目录复制 agy 程序和登录（默认：现在跑 PM2 的账号）
+#   AGY_FROM=/root                                       # 从哪个家目录读取 agy 程序和初始登录（默认：现在跑 PM2 的账号）
 #   TARGET=/opt/wechat-clawbot                           # 程序在 /root 或 /home 下面时，搬到哪里（旧路径留软链接）
 set -uo pipefail
 
@@ -30,6 +33,8 @@ _ENV_REPO=${REPO:-}
 _ENV_SELF_REPO=${SELF_REPO_OVERRIDE:-}
 _ENV_TARGET=${TARGET:-}
 _ENV_HOMEBASE=${HOMEBASE:-}
+_ENV_SHARED_AUTH=${SHARED_AUTH:-}
+_ENV_AUTH_GROUP=${AUTH_GROUP:-}
 _ENV_CACHE=${CACHE:-}
 _ENV_BACKUP=${BACKUP:-}
 _ENV_HIDE=${HIDE:-}
@@ -47,6 +52,8 @@ CONF=${_ENV_CONF:-/etc/clawbot/sandbox.conf}
 
 [ -n "$_ENV_TARGET" ] && TARGET=$_ENV_TARGET
 [ -n "$_ENV_HOMEBASE" ] && HOMEBASE=$_ENV_HOMEBASE
+[ -n "$_ENV_SHARED_AUTH" ] && SHARED_AUTH=$_ENV_SHARED_AUTH
+[ -n "$_ENV_AUTH_GROUP" ] && AUTH_GROUP=$_ENV_AUTH_GROUP
 [ -n "$_ENV_CACHE" ] && CACHE=$_ENV_CACHE
 [ -n "$_ENV_BACKUP" ] && BACKUP=$_ENV_BACKUP
 [ -n "$_ENV_HIDE" ] && HIDE=$_ENV_HIDE
@@ -59,6 +66,8 @@ CONF=${_ENV_CONF:-/etc/clawbot/sandbox.conf}
 
 TARGET=${TARGET:-/opt/wechat-clawbot}
 HOMEBASE=${HOMEBASE:-/var/lib/clawbot/home}
+SHARED_AUTH=${_ENV_SHARED_AUTH:-${SHARED_AUTH:-/var/lib/clawbot/auth}}
+AUTH_GROUP=${_ENV_AUTH_GROUP:-${AUTH_GROUP:-clawbot-auth}}
 CACHE=${CACHE:-/var/cache/clawbot}
 BACKUP=${BACKUP:-/var/backups/clawbot-sandbox}
 HIDE=${HIDE:--/var/lib/docker}
@@ -309,6 +318,7 @@ Slice=clawbot-%i.slice
 Type=simple
 User=clawbot-%i
 Group=clawbot-%i
+SupplementaryGroups=$AUTH_GROUP
 WorkingDirectory=$REPO/bots/%i
 ExecStart=$NODE $REPO/core/$(script_of "$1")
 SyslogIdentifier=clawbot-%i-$1
@@ -324,7 +334,7 @@ TimeoutStopSec=15
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
-ReadWritePaths=$REPO/bots/%i $HOMEBASE/%i
+ReadWritePaths=$REPO/bots/%i $HOMEBASE/%i $SHARED_AUTH
 InaccessiblePaths=$EFFECTIVE_HIDE
 PrivateTmp=yes
 ProtectKernelTunables=yes
@@ -409,6 +419,42 @@ do_cache() {
   done
   chown -R root:root "$CACHE" && chmod -R go-w,a+rX "$CACHE"
 }
+do_shared_auth() {
+  getent group "$AUTH_GROUP" >/dev/null || groupadd --system "$AUTH_GROUP" || return 1
+  install -d -m 755 "$(dirname "$SHARED_AUTH")"
+  install -d -o root -g "$AUTH_GROUP" -m 2770 "$SHARED_AUTH" "$SHARED_AUTH/agy" "$SHARED_AUTH/codex" || return 1
+  chmod 2770 "$SHARED_AUTH" "$SHARED_AUTH/agy" "$SHARED_AUTH/codex"
+}
+consolidate_agy_auth() {
+  do_shared_auth || return 1
+  if [ ! -f "$AGY_CFG/antigravity-oauth-token" ] && [ ! -f "$SHARED_AUTH/agy/antigravity-oauth-token" ]; then
+    echo "    ✗ $AGY_FROM 与 $SHARED_AUTH/agy 都还没有 agy 登录凭证：先运行一次 agy 完成登录"
+    return 1
+  fi
+  install -d -m 700 "$AGY_FROM/.gemini" "$AGY_CFG"
+  local f dst tmp src_real dst_real
+  for f in settings.json antigravity-oauth-token; do
+    dst="$SHARED_AUTH/agy/$f"
+    if [ -f "$AGY_CFG/$f" ] && [ ! -L "$AGY_CFG/$f" ]; then
+      tmp="$SHARED_AUTH/agy/.$f.tmp.$$"
+      install -o root -g "$AUTH_GROUP" -m 0660 "$AGY_CFG/$f" "$tmp" || return 1
+      mv -f "$tmp" "$dst" || return 1
+    elif [ -L "$AGY_CFG/$f" ] && [ -f "$AGY_CFG/$f" ]; then
+      src_real=$(readlink -f "$AGY_CFG/$f" 2>/dev/null || true)
+      dst_real=$(readlink -f "$dst" 2>/dev/null || echo "$dst")
+      if [ -n "$src_real" ] && [ "$src_real" != "$dst_real" ]; then
+        tmp="$SHARED_AUTH/agy/.$f.tmp.$$"
+        install -o root -g "$AUTH_GROUP" -m 0660 "$src_real" "$tmp" || return 1
+        mv -f "$tmp" "$dst" || return 1
+      fi
+    fi
+    if [ -f "$dst" ] && [ ! -L "$dst" ]; then
+      chown root:"$AUTH_GROUP" "$dst" && chmod 0660 "$dst"
+      ln -sfn "$dst" "$AGY_CFG/$f"
+    fi
+  done
+  return 0
+}
 do_ensure_owner_bot() {
   local admin_bot=$1
   [ -n "$admin_bot" ] || return 0
@@ -471,6 +517,7 @@ plan_prepare() {
     step "程序搬到 $TARGET，旧路径留软链接（还没切的机器人照常跑）" "mv $SELF_REPO $TARGET && ln -s $TARGET $SELF_REPO" do_move
   fi
   step "程序目录归 root、所有人只读；按角色锁定机器人目录与 config.json 权限" "" do_lock_repo
+  step "创建共享凭证目录 $SHARED_AUTH（系统组 $AUTH_GROUP，权限 2770）" "$SHARED_AUTH/{agy,codex}" do_shared_auth
   step "共享缓存：浏览器和语音模型复制到 $CACHE，只读" "从 $AGY_FROM/.cache 复制，已有的不重复复制" do_cache
   step "写 3 个服务模板到 $SYSTEMD_DIR/（别的方式装的不覆盖）" "clawbot-{routine,forwarder,scheduler}@.service" do_units
   if [ -n "$FIRST_ADMIN_BOT" ] && [ -z "$(owner_bot)" ]; then
@@ -483,21 +530,26 @@ plan_prepare() {
 
 do_account() {
   local U=$1 H=$2
+  do_shared_auth || return 1
   install -d -m 755 "$(dirname "$HOMEBASE")" "$HOMEBASE"
   id "$U" >/dev/null 2>&1 || useradd --system --user-group --home-dir "$H" --create-home --shell /sbin/nologin "$U" || return 1
+  usermod -aG "$AUTH_GROUP" "$U" || return 1
   chmod 700 "$H"
 }
 do_agy() {
   local U=$1 H=$2 bin; bin=$(agy_bin)
   [ -n "$bin" ] || { echo "    ✗ 在 $AGY_FROM 下面没找到 agy 程序"; return 1; }
-  [ -f "$AGY_CFG/antigravity-oauth-token" ] || { echo "    ✗ $AGY_FROM 的 agy 还没登录：先用那个账号运行一次 agy 完成登录"; return 1; }
+  consolidate_agy_auth || return 1
   install -d -o "$U" -g "$U" -m 700 "$H/.local" "$H/.local/bin" "$H/.gemini" "$H/.gemini/antigravity-cli"
   install -o "$U" -g "$U" -m 755 "$bin" "$H/.local/bin/agy-real"
   printf '#!/bin/bash\nexec "$HOME/.local/bin/agy-real" "$@"\n' > "$H/.local/bin/agy"
   chown "$U:$U" "$H/.local/bin/agy" && chmod 755 "$H/.local/bin/agy"
   local f
   for f in settings.json antigravity-oauth-token; do
-    [ -f "$AGY_CFG/$f" ] && install -o "$U" -g "$U" -m 600 "$AGY_CFG/$f" "$H/.gemini/antigravity-cli/$f"
+    if [ -f "$SHARED_AUTH/agy/$f" ]; then
+      ln -sfn "$SHARED_AUTH/agy/$f" "$H/.gemini/antigravity-cli/$f"
+      chown -h "$U:$U" "$H/.gemini/antigravity-cli/$f"
+    fi
   done
   return 0
 }
@@ -590,8 +642,8 @@ plan_switch() {
     else
       echo "  [$bot] 角色 role=user（沙箱账号 $U，家目录 $H）"
       step "等它空闲：没有智能体在跑、收件箱没有正在处理的消息、不在凌晨整理（最多等 20 分钟）" "" wait_idle "$bot"
-      step "建账号（不能登录，只用来跑服务）" "$U" do_account "$U" "$H"
-      step "复制 agy 程序、设置、登录文件（只复制不打开）；以后这个账号自己更新 agy" "从 $AGY_FROM 复制" do_agy "$U" "$H"
+      step "建账号并加入共享凭证组 $AUTH_GROUP（不能登录，只用来跑服务）" "$U -> $AUTH_GROUP" do_account "$U" "$H"
+      step "复制 agy 程序，并将凭证收敛到 $SHARED_AUTH/agy（0660 root:$AUTH_GROUP）后软链接到家目录" "零副本共享：$SHARED_AUTH/agy" do_agy "$U" "$H"
       step "从 PM2 里删掉它的 3 个进程" "PM2 账号：$(pm2_user || echo 没有在跑)" do_pm2_off "$bot"
       step "技能链接改指到 $REPO/skills-store；程序搬过家的，记忆文件里的旧路径前缀改成新位置" "" do_fix_paths "$bot" "$D"
       step "锁定沙箱目录：目录 root:$U 1770、config.json root:$U 0640，内部运行文件归 $U:$U" "原来的归属记下来，退回时还原" do_own_user "$U" "$D"
@@ -630,7 +682,7 @@ do_check() {
   nsenter -t "$pid" -m -- setpriv --reuid="$uid" --regid="$gid" --init-groups --no-new-privs -- \
     env -i HOME="$H" PATH="$H/.gemini/antigravity-cli/bin:$H/.local/bin:/usr/local/bin:/usr/bin:/bin" LANG=en_US.UTF-8 \
     HF_HOME="$CACHE/huggingface" HF_HUB_OFFLINE=1 PLAYWRIGHT_BROWSERS_PATH="$CACHE/ms-playwright" \
-    OTHERS="$others" HIDDEN="$hidden" D="$D" H="$H" REPO="$REPO" PROBE_MODEL="${AGY_PROBE_MODEL:-}" SKILL_TESTS="${SKILL_TESTS:-}" \
+    OTHERS="$others" HIDDEN="$hidden" D="$D" H="$H" REPO="$REPO" SHARED_AUTH="$SHARED_AUTH" PROBE_MODEL="${AGY_PROBE_MODEL:-}" SKILL_TESTS="${SKILL_TESTS:-}" \
     bash -c '
       ok() { echo "    ✓ $1"; }; bad() { echo "    ✗ $1"; }
       no() { if eval "$2" >/dev/null 2>&1; then bad "$1（居然可以）"; else ok "$1"; fi; }
@@ -646,6 +698,7 @@ do_check() {
       no "写不了 /etc" "touch /etc/.sbx-test"
       yes "能写自己的目录" "touch $D/data/.sbx-test && rm -f $D/data/.sbx-test"
       yes "能写自己的家目录" "touch $H/.sbx-test && rm -f $H/.sbx-test"
+      yes "能通过软链接访问共享凭证 $SHARED_AUTH" "test -L $H/.gemini/antigravity-cli/antigravity-oauth-token && test -r $H/.gemini/antigravity-cli/antigravity-oauth-token"
       out=$(cd "$D" && timeout 180 agy -p "只回复两个字：好的" ${PROBE_MODEL:+--model $PROBE_MODEL} 2>/dev/null | tail -1)
       case "$out" in *好的*) ok "agy 用这个账号能用（回复：$out）" ;; *) bad "agy 试跑没拿到回复：${out:0:80}" ;; esac
       [ "$SKILL_TESTS" = 1 ] || exit 0
@@ -667,17 +720,22 @@ do_check() {
 
 do_sync_login() {
   local bot=$1 U H f
+  consolidate_agy_auth || return 1
   if is_admin_bot "$bot"; then
-    echo "  [$bot] 管理员实例（role=admin，HOME=/root），无需同步到沙箱家目录"
+    echo "  [$bot] 管理员实例（role=admin，HOME=/root），已将 $AGY_CFG 软链接到共享凭证 $SHARED_AUTH/agy"
     return 0
   fi
   U=$(user_of "$bot"); H=$HOMEBASE/$bot
   switched "$bot" || { echo "  [$bot] 不在沙箱里，跳过"; return; }
-  [ -f "$AGY_CFG/antigravity-oauth-token" ] || { echo "  ✗ $AGY_FROM 的 agy 还没登录"; return 1; }
+  id "$U" >/dev/null 2>&1 && usermod -aG "$AUTH_GROUP" "$U"
+  install -d -o "$U" -g "$U" -m 700 "$H/.gemini" "$H/.gemini/antigravity-cli"
   for f in settings.json antigravity-oauth-token; do
-    [ -f "$AGY_CFG/$f" ] && install -o "$U" -g "$U" -m 600 "$AGY_CFG/$f" "$H/.gemini/antigravity-cli/$f"
+    if [ -f "$SHARED_AUTH/agy/$f" ]; then
+      ln -sfn "$SHARED_AUTH/agy/$f" "$H/.gemini/antigravity-cli/$f"
+      chown -h "$U:$U" "$H/.gemini/antigravity-cli/$f"
+    fi
   done
-  echo "  [$bot] 已同步 agy 登录（从 $AGY_FROM）"
+  echo "  [$bot] 已软链接共享 agy 凭证（-> $SHARED_AUTH/agy）"
 }
 
 do_rollback() {
@@ -701,11 +759,12 @@ plan_checks() {
   echo "  node：${NODE:-✗没找到}"
   echo "  程序目录：$SELF_REPO$(needs_move && echo "（在 /root、/home 下或别的账号进不去 → 搬到 $TARGET，旧路径留软链接）" || echo "（无需搬迁，目标目录 $REPO）")"
   echo "  角色分层：管理员实例 [${ALL_ADMIN_BOTS:-无}]；沙箱实例 [${ALL_USER_BOTS:-无}]"
+  echo "  共享凭证：$SHARED_AUTH（系统组 $AUTH_GROUP，0660 软链接共享，零副本复制）"
   echo "  告警配置：$ALERT_CONF（owner_bot=$(o=$(owner_bot); echo "${o:-未设置}")）"
   if [ "$MANAGED_MEMORY" = 1 ]; then
     echo "  记忆管理：管理员与沙箱实例并存 → 启用 clawbot-manager.service（CLAWBOT_MEMORY_MODE=managed）"
   fi
-  echo "  agy：从 $AGY_FROM 复制；程序 $([ -n "$(agy_bin)" ] && echo "$(agy_bin)" || echo ✗没找到)；登录 $([ -f "$AGY_CFG/antigravity-oauth-token" ] && echo 有 || echo ✗没有，先登录)"
+  echo "  agy：源目录 $AGY_FROM；程序 $([ -n "$(agy_bin)" ] && echo "$(agy_bin)" || echo ✗没找到)；登录 $( ([ -f "$AGY_CFG/antigravity-oauth-token" ] || [ -f "$SHARED_AUTH/agy/antigravity-oauth-token" ]) && echo 有 || echo ✗没有，先登录)"
   echo "  技能缓存：$(for c in ms-playwright huggingface; do printf '%s %s；' "$c" "$( [ -d "$CACHE/$c" ] && echo 已有 || ( [ -d "$AGY_FROM/.cache/$c" ] && du -sh "$AGY_FROM/.cache/$c" | cut -f1 ) || echo 没有，用到的技能装好后再放进 "$CACHE")"; done)"
   echo "  PM2：$(pm2_user >/dev/null && echo "在 $(pm2_user) 账号下跑" || echo 没在跑)；本机设置：$([ -f "$CONF" ] && echo "$CONF" || echo 没有，用默认值)"
   echo "  沙箱里隐藏的路径（InaccessiblePaths）：$EFFECTIVE_HIDE"
