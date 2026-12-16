@@ -11,6 +11,7 @@ import { UPGRADE_COMMAND, STATUS_QUESTION } from './merger.js';
 import { ownerBotName, findBotByName, parseMemoryCommand, showChanges, undoItems } from '../memory_history.js';
 import { parseCredentialCommand, saveSkillCredential, credentialHelp, isInstalled } from '../skills.js';
 import {
+  CLAUDE_EFFORT_LEVELS,
   menuPick,
   listAgyModels,
   accountDefaultModel,
@@ -32,6 +33,12 @@ import {
   effortMenuItems,
   effortMenuText,
   effortName,
+  listClaudeModels,
+  chosenClaudeModel,
+  chosenClaudeEffort,
+  claudeModelMenuItems,
+  claudeModelMenuText,
+  claudeEffortMenuText,
 } from '../brain_menu.js';
 import { readAgyUsage, readCodexLimits, quotaReportText } from '../quota.js';
 import {
@@ -50,9 +57,12 @@ import {
   codexQuotaNote,
   codexActiveCount,
 } from '../brains/codex.js';
+import { readClaudeQuota } from '../brains/claude.js';
 
 export { bjWhen };
 export const NO_CODEX_MESSAGE = '这个号没开 GPT 大脑，要用的话请管理员开一下。';
+export const NO_CLAUDE_MESSAGE = '这个号没开 Claude 大脑，要用的话请管理员开一下。';
+export const NO_AGY_MESSAGE = '这个号没开 Antigravity 大脑，要用的话请管理员开一下。';
 
 export function readRawBotConfig(botRoot = process.cwd()) {
   const sameCwd = path.resolve(botRoot) === path.resolve(process.cwd());
@@ -138,16 +148,42 @@ export function parseBrainCommand(text) {
   const named = raw.replace(/^[@＠]?[^\s，,：:。.!！?？]{1,6}[，,：:\s]+/, '');
   for (const t of named === raw ? [raw] : [raw, named]) {
     const c = t.replace(/[\s。.!！~～?？]+$/u, '');
-    if (/^(大脑|查大脑|看大脑|切换大脑)$/.test(c)) return { kind: 'brain_menu' };
+    if (/^(大脑|查大脑|看大脑|切换大脑|换大脑)$/.test(c)) return { kind: 'brain_menu' };
     if (/^(模型|查模型|看模型|切模型|换模型|有哪些模型)$/.test(c)) return { kind: 'model_menu' };
     if (/^(查|看|切|换)?\s*(gpt|codex)\s*的?\s*模型$|^(gpt|codex)\s*有哪些模型$/i.test(c)) return { kind: 'gpt_model_menu' };
+    if (/^(查|看|切|换)?\s*claude\s*的?\s*模型$|^claude\s*有哪些模型$/i.test(c)) return { kind: 'claude_model_menu' };
     if (/^(查|看|切|换)?\s*(agy|antigravity)\s*的?\s*模型$|^(agy|antigravity)\s*有哪些模型$/i.test(c)) return { kind: 'agy_model_menu' };
-    if (/^(查|看|切|换|改)?\s*((gpt|codex)\s*的?\s*)?(推理(强度)?|思考强度)$/i.test(c)) return { kind: 'effort_menu' };
+    if (/^(查|看|切|换|改)?\s*claude\s*的?\s*(推理(强度)?|思考强度)$/i.test(c)) return { kind: 'claude_effort_menu' };
+    if (/^(查|看|切|换|改)?\s*(gpt|codex)\s*的?\s*(推理(强度)?|思考强度)$/i.test(c)) return { kind: 'gpt_effort_menu' };
+    if (/^(查|看|切|换|改)?\s*(推理(强度)?|思考强度)$/i.test(c)) return { kind: 'effort_menu' };
     if (/^(切回默认|恢复默认|恢复默认模型|用默认模型)$/.test(c)) return { kind: 'reset' };
-    if (/^(((切到|切换到|换成|改用)\s*(gpt|codex)|(用|换|调用|切|切换|开)\s*gpt)(\s*模式)?|gpt\s*模式)$/i.test(c)) return { kind: 'on' };
-    if (/^(切回来|切回去|换回来|退出\s*gpt(\s*模式)?|(用|换|切|切到|切换|切换到|换成|改用)\s*agy|用默认大脑)$/i.test(c)) return { kind: 'off' };
-    if (/^(查(一下|下|看|询)?|看(一下|下)?)?\s*(我的?\s*)?((gpt|codex|agy|antigravity|大脑|两边|两个大脑)\s*的?\s*)?(额度|用量|余量|配额)(还剩多少|还有多少|剩多少|怎么样|多少|情况)?$/i.test(c)) return { kind: 'quota' };
-    if (/^(用|让|请|叫|调用|切换到|切换|切到|切|换成|换|改用|开)?\s*gpt\s*[，,:：]?\s*\S/i.test(t)) return { kind: 'once' };
+    if (/^(((切到|切换到|换成|改用)\s*(gpt|codex)|(用|换|调用|切|切换|开)\s*(gpt|codex))(\s*(模式|回答))?|(gpt|codex)\s*模式)$/i.test(c)) {
+      return { kind: 'switch', brain: 'codex' };
+    }
+    if (/^(((切到|切换到|换成|改用)\s*claude|(用|换|调用|切|切换|开)\s*claude)(\s*(模式|回答))?|claude\s*模式)$/i.test(c)) {
+      return { kind: 'switch', brain: 'claude' };
+    }
+    if (/^(((切到|切换到|换成|改用)\s*(agy|antigravity)|(用|换|调用|切|切换|开)\s*(agy|antigravity))(\s*(模式|回答))?|(agy|antigravity)\s*模式)$/i.test(c)) {
+      return { kind: 'switch', brain: 'agy' };
+    }
+    if (/^(切回来|切回去|换回来|切回默认大脑|用默认大脑|退出\s*(gpt|codex|claude)(\s*模式)?)$/i.test(c)) {
+      return { kind: 'back_default' };
+    }
+    if (/^(查(一下|下|看|询)?|看(一下|下)?)?\s*(我的?\s*)?((gpt|codex|claude|agy|antigravity|大脑|两边|两个大脑|三个大脑|各(个)?大脑|所有大脑)\s*的?\s*)?(额度|用量|余量|配额)(还剩多少|还有多少|剩多少|怎么样|多少|情况)?$/i.test(c)) {
+      return { kind: 'quota' };
+    }
+
+    const claudeOnce = t.match(/^(?:(?:用|让|请|叫|调用)\s*claude\s*[，,:：]?\s*|claude\s*[:：，,]\s*)(\S[\s\S]*)$/i);
+    if (claudeOnce) return { kind: 'once', brain: 'claude', prompt: claudeOnce[1].trim() };
+
+    const agyOnce = t.match(/^(?:(?:用|让|请|叫|调用)\s*(?:agy|antigravity)\s*[，,:：]?\s*|(?:agy|antigravity)\s*[:：，,]\s*)(\S[\s\S]*)$/i);
+    if (agyOnce) return { kind: 'once', brain: 'agy', prompt: agyOnce[1].trim() };
+
+    const defOnce = t.match(/^(?:用|让|请|叫|调用)\s*默认大脑\s*[，,:：]?\s*(\S[\s\S]*)$/i);
+    if (defOnce) return { kind: 'once', brain: 'default', prompt: defOnce[1].trim() };
+
+    const gptOnce = t.match(/^(?:(?:用|让|请|叫|调用|切换到|切换|切到|切|换成|换|改用|开)?\s*gpt\s*[，,:：]?\s*|(?:用|让|请|叫|调用|切换到|切换|切到|切|换成|换|改用|开)\s*codex\s*[，,:：]?\s*|codex\s*[:：，,]\s*)(\S[\s\S]*)$/i);
+    if (gptOnce) return { kind: 'once', brain: 'codex', prompt: gptOnce[1].trim() };
   }
   return null;
 }
@@ -167,7 +203,11 @@ export function withModelHint(text, err) {
 export function agyQuotaNotice(q, rawConfig = {}) {
   const when = q?.resetsAt ? bjWhen(q.resetsAt / 1000) : '';
   const codexEnabled = isBrainAllowed('codex', rawConfig);
-  return `默认大脑（Antigravity）的额度用完了${when ? `，大约${when} 恢复` : '，要过一阵才能恢复'}。${codexEnabled ? '急的话说「切到 GPT」先用 GPT；' : ''}发「额度」可以看还剩多少。`;
+  const claudeEnabled = isBrainAllowed('claude', rawConfig);
+  const alt = codexEnabled
+    ? '急的话说「切到 GPT」先用 GPT；'
+    : (claudeEnabled ? '急的话说「切到 claude」先用 Claude；' : '');
+  return `默认大脑（Antigravity）的额度用完了${when ? `，大约${when} 恢复` : '，要过一阵才能恢复'}。${alt}发「额度」可以看还剩多少。`;
 }
 
 export function formatTurnErrorReply(err, {
@@ -199,24 +239,41 @@ export function formatTurnErrorReply(err, {
 }
 
 export async function quotaCommandReply(st, rawConfig = {}, { botRoot = process.cwd(), env = process.env } = {}) {
+  const defBrain = defaultBrainId(rawConfig);
+  const agyEnabled = isBrainAllowed('agy', rawConfig);
   const codexEnabled = isBrainAllowed('codex', rawConfig);
+  const claudeEnabled = isBrainAllowed('claude', rawConfig);
   const codexExe = getCodexExe(env);
   const codexHome = getCodexHome(botRoot, env);
-  const [agy, codex] = await Promise.all([
-    readAgyUsage({ cwd: botRoot, env }),
+  const agyExe = env?.CLAWBOT_AGY_EXE || 'agy';
+
+  const [agy, codex, claude] = await Promise.all([
+    agyEnabled ? readAgyUsage({ exe: agyExe, cwd: botRoot, env }) : null,
     codexEnabled ? readCodexLimits({ exe: codexExe, cwd: botRoot, env: { ...env, CODEX_HOME: codexHome } }) : null,
+    claudeEnabled ? readClaudeQuota({ botRoot, env }) : null,
   ]);
-  console.log(`[额度] 直接查，不调用 AI：Antigravity ${agy.ok ? `查到 ${agy.rows.length} 项` : `没查到（${agy.why}）`}${codexEnabled ? `，GPT ${codex.ok ? '查到了' : `没查到（${codex.why}）`}` : ''}`);
+
   let agyHit = null;
-  try { agyHit = readStateAt('agy_quota', botRoot); } catch {}
-  const codexRecorded = codexEnabled && !codex.ok ? codexQuotaReport(st?.mode, botRoot).split('\n').slice(0, -1).join('\n') : '';
+  if (agyEnabled) {
+    try { agyHit = readStateAt('agy_quota', botRoot); } catch {}
+  }
+  const codexRecorded = codexEnabled && !codex?.ok
+    ? codexQuotaReport(st?.mode, botRoot).split('\n').slice(0, -1).join('\n')
+    : '';
+  const rawMode = typeof st?.mode === 'string' ? st.mode.trim().toLowerCase() : '';
+  const activeMode = rawMode && isBrainAllowed(rawMode, rawConfig) ? rawMode : defBrain;
+
   return quotaReportText({
     agy,
+    agyEnabled,
     codex,
     codexEnabled,
     codexRecorded,
+    claude,
+    claudeEnabled,
     agyHit,
-    mode: codexEnabled && st?.mode === 'codex' ? 'codex' : 'agy',
+    defaultBrain: defBrain,
+    mode: activeMode,
     when: bjWhen,
   });
 }
@@ -224,14 +281,23 @@ export async function quotaCommandReply(st, rawConfig = {}, { botRoot = process.
 export async function brainCommandReply(cmd, pick, rawConfig = {}, { botRoot = process.cwd(), env = process.env } = {}) {
   const now = Date.now();
   const st = readStateAt('brain', botRoot);
+  const allowed = allowedBrains(rawConfig);
+  const defBrain = defaultBrainId(rawConfig);
+  const agyEnabled = isBrainAllowed('agy', rawConfig);
+  const codexEnabled = isBrainAllowed('codex', rawConfig);
+  const claudeEnabled = isBrainAllowed('claude', rawConfig);
+  const rawMode = typeof st.mode === 'string' ? st.mode.trim().toLowerCase() : '';
+  const activeBrain = rawMode && isBrainAllowed(rawMode, rawConfig) ? rawMode : defBrain;
+
   const chosen = chosenModel(st);
   const gptChosen = chosenCodexModel(st);
   const gptEffort = chosenEffort(st);
+  const claudeChosen = chosenClaudeModel(st);
+  const claudeEffort = chosenClaudeEffort(st);
   const defaultName = accountDefaultModel(env?.HOME);
   const codexHome = getCodexHome(botRoot, env);
   const codexExe = getCodexExe(env);
   const codexCfg = codexConfig(codexHome);
-  const codexEnabled = isBrainAllowed('codex', rawConfig);
   const codexCatalog = () => listCodexModels({ exe: codexExe, cwd: botRoot, env: { ...env, CODEX_HOME: codexHome } });
 
   if (pick && !pick.item) {
@@ -247,23 +313,81 @@ export async function brainCommandReply(cmd, pick, rawConfig = {}, { botRoot = p
     console.log('[切换大脑] GPT 额度用完了，没切');
     return `GPT 的额度用完了，${bjWhen(empty.resets_at)} 恢复，先接着用默认的大脑。`;
   };
+
   const toCodex = () => {
     const blocked = codexBlocked();
     if (blocked) return blocked;
     writeStateAt('brain', { mode: 'codex', changed_at: now, last_used_at: now }, botRoot);
     console.log('[切换大脑] GPT（Codex）');
+    if (defBrain === 'codex') {
+      return '好，换回来了，接下来用默认的大脑（GPT）回答。';
+    }
     return '好，接下来用 GPT 回答（说「切回来」换回）。';
   };
+
+  const toClaude = () => {
+    if (!claudeEnabled) return NO_CLAUDE_MESSAGE;
+    writeStateAt('brain', { mode: 'claude', changed_at: now, last_used_at: now }, botRoot);
+    console.log('[切换大脑] Claude');
+    if (defBrain === 'claude') {
+      return `好，换回来了，接下来用默认的大脑（Claude）回答${claudeChosen ? `（模型：${claudeChosen.name}）` : ''}。`;
+    }
+    return '好，接下来用 Claude 回答（说「切回来」换回）。';
+  };
+
   const toAgy = () => {
+    if (!agyEnabled) return NO_AGY_MESSAGE;
     writeStateAt('brain', { mode: 'agy', changed_at: now }, botRoot);
     console.log('[切换大脑] Antigravity');
-    return `好，换回来了，接下来用默认的大脑回答${chosen ? `（模型：${chosen.name}）` : ''}。`;
+    if (defBrain === 'agy') {
+      return `好，换回来了，接下来用默认的大脑回答${chosen ? `（模型：${chosen.name}）` : ''}。`;
+    }
+    return '好，接下来用 Antigravity 回答（说「切回来」换回）。';
   };
-  const usingCodex = st.mode === 'codex' && codexEnabled;
-  const leftCodex = usingCodex ? '也从 GPT 切回了 Antigravity。' : '';
-  const joinedCodex = usingCodex ? '' : '也切到了 GPT。';
 
-  if (pick?.menu.kind === 'brain') return pick.item.brain === 'codex' ? toCodex() : toAgy();
+  const switchToBrain = (brainId) => {
+    if (brainId === 'codex') return toCodex();
+    if (brainId === 'claude') return toClaude();
+    if (brainId === 'agy') return toAgy();
+    return `不认识大脑「${brainId}」。`;
+  };
+
+  const usingCodex = activeBrain === 'codex';
+  const usingClaude = activeBrain === 'claude';
+  const leftOtherForAgy = usingCodex ? '也从 GPT 切回了 Antigravity。' : (usingClaude ? '也从 Claude 切到了 Antigravity。' : '');
+  const joinedCodex = usingCodex ? '' : '也切到了 GPT。';
+  const joinedClaude = usingClaude ? '' : '也切到了 Claude。';
+
+  if (pick?.menu.kind === 'brain') return switchToBrain(pick.item.brain);
+
+  if (pick?.menu.kind === 'claude_effort' || pick?.menu.kind === 'claude_model') {
+    if (!claudeEnabled) return NO_CLAUDE_MESSAGE;
+    if (pick.menu.kind === 'claude_effort') {
+      const e = pick.item.effort;
+      writeStateAt('brain', {
+        mode: 'claude',
+        changed_at: now,
+        last_used_at: now,
+        claude_effort: e,
+      }, botRoot);
+      console.log(`[切换 Claude 推理强度] ${e}`);
+      return `Claude 的推理强度改成「${effortName(e)}」，下一条消息生效。${joinedClaude}`;
+    }
+    const item = pick.item;
+    writeStateAt('brain', {
+      mode: 'claude',
+      changed_at: now,
+      last_used_at: now,
+      claude_model: item.reset ? null : item.id,
+      claude_model_name: item.reset ? null : item.name,
+    }, botRoot);
+    console.log(`[切换 Claude 模型] ${item.reset ? '恢复默认' : item.id}`);
+    const what = item.reset
+      ? `已恢复 Claude 的默认模型${pick.menu.default_name ? `（${pick.menu.default_name}）` : ''}`
+      : `已切换到 ${pick.n}. ${item.name}`;
+    return `${what}，下一条消息生效。${joinedClaude}`;
+  }
+
   if (pick?.menu.kind === 'effort' || pick?.menu.kind === 'gpt_model') {
     const blocked = codexBlocked();
     if (blocked) return blocked;
@@ -290,28 +414,52 @@ export async function brainCommandReply(cmd, pick, rawConfig = {}, { botRoot = p
     const effortNote = dropEffort ? `这个模型没有「${effortName(gptEffort)}」这一档，推理强度回到默认${fallback ? `的「${effortName(fallback)}」` : ''}。` : '';
     return `${what}，下一条消息生效。${joinedCodex}${effortNote}`;
   }
+
   if (pick) {
+    if (!agyEnabled) return NO_AGY_MESSAGE;
     if (pick.item.reset) {
       writeStateAt('brain', { mode: 'agy', changed_at: now, agy_model: null, agy_model_name: null }, botRoot);
       console.log('[切换模型] Antigravity 恢复默认');
-      return `已恢复默认模型${defaultName ? `（${defaultName}）` : ''}，下一条消息生效。${leftCodex}`;
+      return `已恢复默认模型${defaultName ? `（${defaultName}）` : ''}，下一条消息生效。${leftOtherForAgy}`;
     }
     writeStateAt('brain', { mode: 'agy', changed_at: now, agy_model: pick.item.id, agy_model_name: pick.item.name }, botRoot);
     console.log(`[切换模型] ${pick.item.id}`);
-    return `已切换到 ${pick.n}. ${pick.item.name}，下一条消息生效。${leftCodex}`;
+    return `已切换到 ${pick.n}. ${pick.item.name}，下一条消息生效。${leftOtherForAgy}`;
   }
 
   if (cmd.kind === 'on') return toCodex();
-  if (cmd.kind === 'off') return toAgy();
+  if (cmd.kind === 'off' || cmd.kind === 'back_default') return switchToBrain(defBrain);
+  if (cmd.kind === 'switch') return switchToBrain(cmd.brain);
+
   if (cmd.kind === 'reset') {
-    writeStateAt('brain', { mode: 'agy', changed_at: now, agy_model: null, agy_model_name: null, gpt_model: null, gpt_model_name: null, gpt_effort: null }, botRoot);
+    writeStateAt('brain', {
+      mode: defBrain,
+      changed_at: now,
+      agy_model: null,
+      agy_model_name: null,
+      gpt_model: null,
+      gpt_model_name: null,
+      gpt_effort: null,
+      claude_model: null,
+      claude_model_name: null,
+      claude_effort: null,
+    }, botRoot);
     console.log('[切换大脑] 大脑和模型都恢复默认');
+    if (defBrain === 'claude') {
+      return '好，大脑和模型都恢复默认了：接下来用 Claude 默认模型回答。';
+    }
+    if (defBrain === 'codex') {
+      return '好，大脑和模型都恢复默认了：接下来用 GPT 默认模型回答。';
+    }
     const gptToo = gptChosen || gptEffort ? 'GPT 的模型和推理强度也恢复默认了。' : '';
-    return `好，大脑和模型都恢复默认了：接下来用 Antigravity、账号设置里的模型${defaultName ? `（${defaultName}）` : ''}回答。${gptToo}`;
+    const claudeToo = claudeChosen || claudeEffort ? 'Claude 的模型和推理强度也恢复默认了。' : '';
+    return `好，大脑和模型都恢复默认了：接下来用 Antigravity、账号设置里的模型${defaultName ? `（${defaultName}）` : ''}回答。${gptToo}${claudeToo}`;
   }
+
   if (cmd.kind === 'quota') return quotaCommandReply(st, rawConfig, { botRoot, env });
+
   if (cmd.kind === 'brain_menu') {
-    writeStateAt('brain', { menu: { kind: 'brain', at: now, items: brainMenuItems() } }, botRoot);
+    writeStateAt('brain', { menu: { kind: 'brain', at: now, items: brainMenuItems(allowed) } }, botRoot);
     const modelName = chosen ? chosen.name : defaultName ? `${defaultName}，账号默认` : '账号默认';
     let codexNote = '';
     if (codexEnabled) {
@@ -324,10 +472,73 @@ export async function brainCommandReply(cmd, pick, rawConfig = {}, { botRoot = p
         codexQuotaNote(botRoot),
       ].filter(Boolean).join('；');
     }
+    let claudeNote = '';
+    if (claudeEnabled) {
+      const cat = await listClaudeModels({ botRoot, env });
+      const def = cat.defaultModel;
+      const eff = claudeEffort || cat.defaultEffort;
+      claudeNote = [
+        `模型：${claudeChosen ? claudeChosen.name : def ? `${def.name}，默认` : '默认'}`,
+        eff ? `推理：${effortName(eff)}${claudeEffort ? '' : '，默认'}` : '',
+      ].filter(Boolean).join('；');
+    }
     console.log('[大脑菜单] 已发');
-    return brainMenuText({ mode: st.mode, codexEnabled, codexNote, modelName });
+    return brainMenuText({
+      mode: activeBrain,
+      allowed,
+      defaultBrain: defBrain,
+      codexEnabled,
+      codexNote,
+      claudeNote,
+      modelName,
+    });
   }
-  if (cmd.kind === 'gpt_model_menu' || cmd.kind === 'effort_menu' || (cmd.kind === 'model_menu' && usingCodex)) {
+
+  const wantsClaudeMenu = cmd.kind === 'claude_model_menu'
+    || cmd.kind === 'claude_effort_menu'
+    || (cmd.kind === 'model_menu' && activeBrain === 'claude')
+    || (cmd.kind === 'effort_menu' && (activeBrain === 'claude' || (!codexEnabled && claudeEnabled)));
+
+  if (wantsClaudeMenu) {
+    if (!claudeEnabled) return NO_CLAUDE_MESSAGE;
+    const cat = await listClaudeModels({ botRoot, env });
+    const def = cat.defaultModel;
+    if (cmd.kind === 'claude_effort_menu' || cmd.kind === 'effort_menu') {
+      const levels = [...CLAUDE_EFFORT_LEVELS];
+      writeStateAt('brain', {
+        menu: {
+          kind: 'claude_effort',
+          at: now,
+          items: effortMenuItems(levels),
+          default_effort: cat.defaultEffort,
+        },
+      }, botRoot);
+      console.log(`[Claude 推理菜单] 已发：${levels.length} 档`);
+      return claudeEffortMenuText({
+        levels,
+        chosen: claudeEffort,
+        defaultEffort: cat.defaultEffort,
+        modelName: claudeChosen?.name || def?.name || '',
+      });
+    }
+    writeStateAt('brain', {
+      menu: {
+        kind: 'claude_model',
+        at: now,
+        items: claudeModelMenuItems(cat.models, def),
+        default_name: def?.name || '',
+      },
+    }, botRoot);
+    console.log(`[Claude 模型菜单] 已发：${cat.models.length} 个`);
+    return claudeModelMenuText({ models: cat.models, chosen: claudeChosen, def });
+  }
+
+  const wantsCodexMenu = cmd.kind === 'gpt_model_menu'
+    || cmd.kind === 'gpt_effort_menu'
+    || cmd.kind === 'effort_menu'
+    || (cmd.kind === 'model_menu' && activeBrain === 'codex');
+
+  if (wantsCodexMenu) {
     if (!codexEnabled) return NO_CODEX_MESSAGE;
     const cat = await codexCatalog();
     if (!cat.ok) {
@@ -336,7 +547,7 @@ export async function brainCommandReply(cmd, pick, rawConfig = {}, { botRoot = p
       return `暂时拿不到 GPT 的模型目录（Codex ${cat.why}），过一会儿再试。`;
     }
     const def = codexDefaultModel(cat.models, codexCfg);
-    if (cmd.kind === 'effort_menu') {
+    if (cmd.kind === 'effort_menu' || cmd.kind === 'gpt_effort_menu') {
       const cur = (gptChosen && cat.models.find((m) => m.id === gptChosen.id)) || def;
       const levels = cur?.levels?.length ? cur.levels : ['low', 'medium', 'high', 'xhigh', 'max'];
       const defaultEffort = codexDefaultEffort(cur, codexCfg);
@@ -348,7 +559,10 @@ export async function brainCommandReply(cmd, pick, rawConfig = {}, { botRoot = p
     console.log(`[GPT 模型菜单] 已发：${cat.models.length} 个`);
     return codexModelMenuText({ models: cat.models, chosen: gptChosen, def });
   }
-  const res = await listAgyModels({ cwd: botRoot, env });
+
+  if (!agyEnabled) return NO_AGY_MESSAGE;
+  const agyExe = env?.CLAWBOT_AGY_EXE || 'agy';
+  const res = await listAgyModels({ cwd: botRoot, env, exe: agyExe });
   if (!res.ok) {
     writeStateAt('brain', { menu: null }, botRoot);
     console.warn(`[模型菜单] 没拿到模型列表：agy ${res.why}${res.detail ? `（${res.detail}）` : ''}`);
@@ -395,7 +609,7 @@ export async function checkCodexIdle({
   writeStateAt('brain', { mode: defaultBrainId(rawConfig), changed_at: Date.now(), auto_off_at: Date.now() }, botRoot);
   const span = minutes >= 60 && minutes % 60 === 0 ? `${minutes / 60} 小时` : `${minutes} 分钟`;
   const text = `好一阵（${span}）没用 GPT 了，已经自动切回默认大脑，省点 GPT 额度。要接着用就说「切到 GPT」。`;
-  console.log(`[切换大脑] ${span}没用 GPT，自动切回 Antigravity`);
+  console.log(`[切换大脑] ${span}没用 GPT，自动切回默认大脑`);
   appendLog(`AI回复(系统): ${text}`);
   const to = config.authorized_user_id;
   const token = readStateAt('forwarder', botRoot).last_context_token;
@@ -408,7 +622,6 @@ export async function checkCodexIdle({
   }
   return true;
 }
-
 
 export async function handleCredentialTurn({ task, config, botRoot = process.cwd(), appendLog = () => {} }) {
   const { from_user_id, message_text, context_token } = task;

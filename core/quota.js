@@ -1,13 +1,7 @@
-// 查两个大脑的额度（12-01）：「额度」由程序直接回，不经过 AI、不花额度。
-//   Antigravity：agy -p "/usage"（agy 自带的查询，3~4 秒）；GPT：codex app-server 的 account/rateLimits/read（1~2 秒）。
-//   都用这个机器人自己的账号查（同一台服务器上几个号共用一个账号的，看到的数字一样）。
-// 另外：Antigravity 额度用完时（RESOURCE_EXHAUSTED … Resets in 2h35m），认出来、算出几点恢复。
 import { execFile, spawn } from 'node:child_process';
 
 const failWhy = (error) => (error?.killed ? '超时了' : error ? `出错了（退出码 ${error.code ?? '?'}）` : '没给结果');
 
-// agy /usage 的输出：每行 "<模型组>\t<Weekly|Five Hour> Limit Remaining\t<剩余百分比>\t<重置时间（UTC）>"；
-// 没用过的组重置时间是 1970-01-01，当作没有
 export function parseAgyUsage(stdout) {
   const rows = [];
   for (const line of String(stdout || '').split('\n')) {
@@ -22,7 +16,6 @@ export function parseAgyUsage(stdout) {
   return rows;
 }
 
-// 用这个号自己的账号跑一次 agy -p "/usage"
 export function readAgyUsage({ exe = 'agy', cwd, env = process.env, timeoutMs = 30_000 } = {}) {
   return new Promise((resolve) => {
     const child = execFile(exe, ['-p', '/usage'], { cwd, env, timeout: timeoutMs, maxBuffer: 1024 * 1024 }, (error, stdout) => {
@@ -33,8 +26,6 @@ export function readAgyUsage({ exe = 'agy', cwd, env = process.env, timeoutMs = 
   });
 }
 
-// 用这个号自己的 GPT 登录问一次实时额度（codex app-server：initialize → initialized → account/rateLimits/read）
-// primary = 5 小时窗口，secondary = 一周；usedPercent 是已经用掉的百分比，resetsAt 是秒
 export function readCodexLimits({ exe = 'codex', cwd, env = process.env, timeoutMs = 15_000 } = {}) {
   return new Promise((resolve) => {
     let done = false;
@@ -57,7 +48,6 @@ export function readCodexLimits({ exe = 'codex', cwd, env = process.env, timeout
       return finish({ ok: false, why: `启动不了（${e.code || e.message}）` });
     }
     child.on('error', (e) => finish({ ok: false, why: `启动不了（${e.code || e.message}）` }));
-    // 用 close（输出都读完了才算）：exit 可能比最后几行输出先到
     child.on('close', (code) => finish({ ok: false, why: `提前退出了（退出码 ${code}）` }));
     child.stdout.on('data', (d) => {
       buf += d;
@@ -85,8 +75,6 @@ export function readCodexLimits({ exe = 'codex', cwd, env = process.env, timeout
   });
 }
 
-// Antigravity 的"额度用完了"：AGY_ERROR 里是 RESOURCE_EXHAUSTED（Individual quota reached … Resets in 2h35m39s）。
-// 认出来返回 { resetsAt }（毫秒；没写几点恢复就是 null）；不是额度用完返回 null
 export function parseAgyQuotaError(text, now = Date.now()) {
   const s = String(text || '');
   if (!/RESOURCE_EXHAUSTED|Individual quota reached|quota reached/i.test(s)) return null;
@@ -98,44 +86,83 @@ export function parseAgyQuotaError(text, now = Date.now()) {
 const GROUP_NAMES = { 'gemini models': 'Gemini', 'claude and gpt models': 'Claude 和 GPT 系列' };
 const pctLeft = (left, when, verb) => `${left <= 0 ? '已经用完' : `还剩 ${left}%`}${when ? `（${when} ${verb}）` : ''}`;
 
-// 「额度」的回复。when(秒) → "今天 18:00" 这样的北京时间；
-// agy / codex 是上面两个函数的结果（codex 没开就是 null）；codexRecorded：GPT 实时查不到时，上次用 GPT 记下的那几行；
-// agyHit：最近一次 Antigravity 额度用完的记录 { hit_at, resets_at }（毫秒）
-export function quotaReportText({ agy, codex = null, codexEnabled = false, codexRecorded = '', agyHit = null, mode = 'agy', when = () => '', now = Date.now() }) {
+export function quotaReportText({
+  agy = null,
+  agyEnabled = true,
+  codex = null,
+  codexEnabled = false,
+  codexRecorded = '',
+  claude = null,
+  claudeEnabled = false,
+  agyHit = null,
+  defaultBrain = 'agy',
+  mode = 'agy',
+  when = () => '',
+  now = Date.now(),
+} = {}) {
   const sec = (ms) => (ms ? ms / 1000 : 0);
-  const lines = ['额度（刚查的，查额度本身不花额度）：', '【默认大脑 Antigravity】'];
-  if (agy?.ok) {
-    const groups = [...new Set(agy.rows.map((r) => r.group))];
-    for (const g of groups) {
-      const five = agy.rows.find((r) => r.group === g && r.window === '5h');
-      const week = agy.rows.find((r) => r.group === g && r.window === 'week');
-      const name = GROUP_NAMES[g.toLowerCase()] || g;
-      const unused = [five, week].every((r) => !r || (r.remaining >= 100 && !r.resetsAt));
-      if (unused) {
-        lines.push(`· ${name}：没用过，都还剩 100%`);
-        continue;
+  const lines = ['额度（刚查的，查额度本身不花额度）：'];
+
+  if (agyEnabled) {
+    lines.push(defaultBrain === 'agy' ? '【默认大脑 Antigravity】' : '【Antigravity】');
+    if (agy?.ok) {
+      const groups = [...new Set(agy.rows.map((r) => r.group))];
+      for (const g of groups) {
+        const five = agy.rows.find((r) => r.group === g && r.window === '5h');
+        const week = agy.rows.find((r) => r.group === g && r.window === 'week');
+        const name = GROUP_NAMES[g.toLowerCase()] || g;
+        const unused = [five, week].every((r) => !r || (r.remaining >= 100 && !r.resetsAt));
+        if (unused) {
+          lines.push(`· ${name}：没用过，都还剩 100%`);
+          continue;
+        }
+        const parts = [];
+        if (five) parts.push(`5 小时内${pctLeft(five.remaining, when(sec(five.resetsAt)), '恢复')}`);
+        if (week) parts.push(`本周${pctLeft(week.remaining, when(sec(week.resetsAt)), '重置')}`);
+        lines.push(`· ${name}：${parts.join('；')}`);
       }
-      const parts = [];
-      if (five) parts.push(`5 小时内${pctLeft(five.remaining, when(sec(five.resetsAt)), '恢复')}`);
-      if (week) parts.push(`本周${pctLeft(week.remaining, when(sec(week.resetsAt)), '重置')}`);
-      lines.push(`· ${name}：${parts.join('；')}`);
+    } else {
+      lines.push(`· 这会儿查不到（agy ${agy?.why || '没给结果'}）`);
+      if (agyHit?.resets_at && agyHit.resets_at > now) lines.push(`· ${when(sec(agyHit.hit_at))} 用完过一次，大约 ${when(sec(agyHit.resets_at))} 恢复`);
     }
-  } else {
-    lines.push(`· 这会儿查不到（agy ${agy?.why || '没给结果'}）`);
-    if (agyHit?.resets_at && agyHit.resets_at > now) lines.push(`· ${when(sec(agyHit.hit_at))} 用完过一次，大约 ${when(sec(agyHit.resets_at))} 恢复`);
   }
+
   if (codexEnabled) {
+    const codexHeader = defaultBrain === 'codex' ? '【默认大脑 GPT】' : '【GPT】';
     if (codex?.ok) {
       const parts = [];
       if (codex.primary) parts.push(`5 小时内${pctLeft(100 - codex.primary.usedPercent, when(codex.primary.resetsAt), '恢复')}`);
       if (codex.secondary) parts.push(`本周${pctLeft(100 - codex.secondary.usedPercent, when(codex.secondary.resetsAt), '重置')}`);
-      lines.push(`【GPT】${parts.join('；')}`);
+      lines.push(`${codexHeader}${parts.join('；')}`);
     } else {
-      lines.push(`【GPT】实时查不到（${codex?.why || '没给结果'}）`);
+      lines.push(`${codexHeader}实时查不到（${codex?.why || '没给结果'}）`);
       if (codexRecorded) lines.push(codexRecorded);
     }
   }
-  // 没开 GPT 的号就算运行状态里还留着 codex，也是在用默认大脑
-  lines.push(codexEnabled && mode === 'codex' ? '现在用的是 GPT。' : '现在用的是默认大脑。');
+
+  if (claudeEnabled) {
+    const claudeHeader = defaultBrain === 'claude' ? '【默认大脑 Claude】' : '【Claude】';
+    if (claude?.hit_at && (!claude.resets_at || claude.resets_at > now) && (now - claude.hit_at < 86_400_000)) {
+      const hitWhen = when(sec(claude.hit_at));
+      const resetPart = claude.resets_at && claude.resets_at > now ? `，大约 ${when(sec(claude.resets_at))} 恢复` : '';
+      lines.push(`${claudeHeader}${hitWhen ? `${hitWhen} ` : ''}触发过用量限制${resetPart}${claude.detail ? `（${claude.detail}）` : ''}`);
+    } else if (claude && claude.available === false) {
+      lines.push(`${claudeHeader}这会儿不可用（${claude.why || '未安装 claude 命令'}）`);
+    } else {
+      lines.push(`${claudeHeader}已开启（按账号订阅或 API 额度计费，当前无受限记录）`);
+    }
+  }
+
+  const normalizedMode = typeof mode === 'string' ? mode.trim().toLowerCase() : '';
+  if (codexEnabled && normalizedMode === 'codex' && defaultBrain !== 'codex') {
+    lines.push('现在用的是 GPT。');
+  } else if (claudeEnabled && normalizedMode === 'claude' && defaultBrain !== 'claude') {
+    lines.push('现在用的是 Claude。');
+  } else if (agyEnabled && normalizedMode === 'agy' && defaultBrain !== 'agy') {
+    lines.push('现在用的是 Antigravity。');
+  } else {
+    lines.push('现在用的是默认大脑。');
+  }
+
   return lines.join('\n');
 }
