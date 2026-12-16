@@ -773,7 +773,7 @@ ${chunk}`;
 
 // 整理用的智能体在一个空目录里跑，只要它的文字回复（改动清单），它碰不到记忆文件
 const CONSOLIDATION_AGENT_DIR = path.join('data', 'state', 'consolidation-agent');
-// 整理用哪个模型：默认跟这个账号的设置走；环境变量可以单独指定（比如 gemini-3.8-flash-medium）
+// 整理用哪个模型：默认跟这个账号的设置走；环境变量可以单独指定（比如 gemini-4-hydrogen-medium）
 const CONSOLIDATION_MODEL = process.env.CLAWBOT_CONSOLIDATION_MODEL || '';
 function runConsolidationAgent(promptText) {
   return new Promise((resolve) => {
