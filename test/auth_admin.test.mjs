@@ -20,6 +20,7 @@ const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..
 const CLAWBOT_BIN = path.join(REPO_ROOT, 'bin', 'clawbot.js');
 const NEW_BOT_SH = path.join(REPO_ROOT, 'scripts', 'new_bot.sh');
 const INSTALL_SANDBOX_SH = path.join(REPO_ROOT, 'deploy', 'sandbox', 'install_sandbox.sh');
+const AUTH_SYNC_PY = path.join(REPO_ROOT, 'deploy', 'sandbox', 'clawbot-auth-sync.py');
 const IS_ROOT = typeof process.getuid === 'function' && process.getuid() === 0;
 
 function createFixtureLayout(sandbox) {
@@ -387,6 +388,8 @@ test('install_sandbox.sh plan configures clawbot-auth, SHARED_AUTH, Supplementar
     assert.match(planOut, new RegExp(`InaccessiblePaths=.*-${escapedRepo}/bots/admin-bot`));
     assert.match(planOut, /Environment=CLAWBOT_MEMORY_MODE=managed/);
     assert.match(planOut, /clawbot-manager\.service/);
+    assert.match(planOut, /StateDirectoryMode=0755/);
+    assert.match(planOut, /clawbot-auth-sync\.\{service,path,timer\}/);
     assert.match(planOut, new RegExp(`ReadOnlyPaths=${escapedRepo}`));
     assert.match(planOut, new RegExp(`ReadWritePaths=${escapedRepo}/bots`));
 
@@ -899,6 +902,171 @@ link_all_brains_to_home root "$HOMEBASE/bot-a"`,
         '0640',
       );
     }
+  } finally {
+    await sandbox.cleanup();
+  }
+});
+
+test('clawbot-auth-sync.py heals agy unified+session drift, promotes rotated Codex refresh_token, rejects cross-account swaps, and install_sandbox.sh emits StateDirectoryMode=0755 and directory watchers', async () => {
+  const sandbox = createSandboxEnv();
+  try {
+    const fx = createFixtureLayout(sandbox);
+    addBot({ name: 'admin-bot', ...fx.paths });
+    addBot({ name: 'family-bot', ...fx.paths });
+
+    const renderedUnits = execFileSync(
+      'bash',
+      [
+        '-c',
+        `eval "$(sed '/^case "\\$MODE" in/,$d' "$1")"
+echo "===MANAGER==="
+manager_unit_text
+echo "===SYNC_SERVICE==="
+auth_sync_service_text
+echo "===SYNC_PATH==="
+auth_sync_path_text
+echo "===SYNC_TIMER==="
+auth_sync_timer_text`,
+        'bash',
+        INSTALL_SANDBOX_SH,
+      ],
+      {
+        env: fx.cliEnv({
+          REPO: fx.repoDir,
+          SELF_REPO_OVERRIDE: fx.repoDir,
+          AGY_FROM: fx.rootHome,
+          HOMEBASE: fx.homeBaseDir,
+          SHARED_AUTH: fx.sharedAuthDir,
+          AUTH_GROUP: IS_ROOT ? 'root' : 'clawbot-auth',
+          ALERT_CONF: fx.alertConfigPath,
+          SYSTEMD_DIR: fx.systemdDir,
+        }),
+        encoding: 'utf8',
+      },
+    );
+    assert.match(renderedUnits, /StateDirectoryMode=0755/);
+    assert.doesNotMatch(renderedUnits, /StateDirectoryMode=0700/);
+    assert.match(renderedUnits, /StartLimitIntervalSec=0/);
+    assert.match(renderedUnits, /UMask=0077/);
+    assert.match(renderedUnits, new RegExp(`CLAWBOT_ALERT_CONFIG=${fx.alertConfigPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+    assert.match(renderedUnits, new RegExp(`CLAWBOT_SYSTEMD_DIR=${fx.systemdDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+    assert.match(renderedUnits, /clawbot-auth-sync\.py/);
+    assert.match(renderedUnits, new RegExp(`PathChanged=${fx.sharedAuthDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/agy`));
+    assert.match(renderedUnits, new RegExp(`PathChanged=${fx.rootHome.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/\\.gemini/antigravity-cli`));
+    assert.match(renderedUnits, new RegExp(`PathChanged=${fx.homeBaseDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/family-bot/\\.gemini/antigravity-cli`));
+    assert.match(renderedUnits, new RegExp(`PathChanged=${fx.homeBaseDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/family-bot/\\.codex`));
+
+    const syncEnv = fx.cliEnv({
+      CLAWBOT_REPO_DIR: REPO_ROOT,
+      CLAWBOT_BOTS_DIR: fx.botsDir,
+      CLAWBOT_NODE_BIN: process.execPath,
+    });
+    const runSyncScript = () => execFileSync('python3', [AUTH_SYNC_PY], { env: syncEnv, encoding: 'utf8' });
+
+    const rootAgyDir = path.join(fx.rootHome, '.gemini', 'antigravity-cli');
+    const familyHome = path.join(fx.homeBaseDir, 'family-bot');
+    const familyAgyDir = path.join(familyHome, '.gemini', 'antigravity-cli');
+    const rootCodexDir = path.join(fx.rootHome, '.codex');
+    const familyCodexDir = path.join(familyHome, '.codex');
+    fs.mkdirSync(rootAgyDir, { recursive: true });
+    fs.mkdirSync(familyAgyDir, { recursive: true });
+    fs.mkdirSync(rootCodexDir, { recursive: true });
+    fs.mkdirSync(familyCodexDir, { recursive: true });
+
+    const agyV1 = JSON.stringify({
+      id_token_email: 'user@example.com',
+      unified: true,
+      token: { access_token: 'agy-at-1', refresh_token: 'agy-rt-1', expiry: '2026-12-16T10:00:00Z' },
+    });
+    const codexV1 = JSON.stringify({
+      last_refresh: '2026-12-16T10:00:00Z',
+      tokens: { account_id: 'acct-001', access_token: 'cx-at-1', refresh_token: 'cx-rt-1' },
+    });
+    fs.writeFileSync(path.join(rootAgyDir, 'antigravity-oauth-token-unified'), agyV1, { mode: 0o600 });
+    fs.writeFileSync(path.join(rootAgyDir, 'antigravity-oauth-token-unified-session'), '', { mode: 0o600 });
+    fs.writeFileSync(path.join(rootCodexDir, 'auth.json'), codexV1, { mode: 0o600 });
+
+    runSyncScript();
+
+    const sharedAgy = path.join(fx.sharedAuthDir, 'agy', 'antigravity-oauth-token-unified');
+    const sharedSess = path.join(fx.sharedAuthDir, 'agy', 'antigravity-oauth-token-unified-session');
+    const sharedCodex = path.join(fx.sharedAuthDir, 'codex', 'auth.json');
+    assert.equal(fs.lstatSync(path.join(familyAgyDir, 'antigravity-oauth-token-unified')).isSymbolicLink(), true);
+    assert.equal(fs.lstatSync(path.join(familyAgyDir, 'antigravity-oauth-token-unified-session')).isSymbolicLink(), true);
+    assert.equal(fs.lstatSync(path.join(familyCodexDir, 'auth.json')).isSymbolicLink(), true);
+
+    assert.equal(runSyncScript().trim(), '');
+
+    const agyV2 = JSON.stringify({
+      id_token_email: 'user@example.com',
+      unified: true,
+      token: { access_token: 'agy-at-2', refresh_token: 'agy-rt-1', expiry: '2026-12-16T20:00:00+08:00' },
+    });
+    fs.unlinkSync(path.join(familyAgyDir, 'antigravity-oauth-token-unified'));
+    fs.writeFileSync(path.join(familyAgyDir, 'antigravity-oauth-token-unified'), agyV2, { mode: 0o600 });
+    fs.unlinkSync(path.join(familyAgyDir, 'antigravity-oauth-token-unified-session'));
+    fs.writeFileSync(path.join(familyAgyDir, 'antigravity-oauth-token-unified-session'), '', { mode: 0o600 });
+
+    const codexRotated = JSON.stringify({
+      last_refresh: '2026-12-16T12:00:00Z',
+      tokens: { account_id: 'acct-001', access_token: 'cx-at-2', refresh_token: 'cx-rt-rotated-2' },
+    });
+    fs.unlinkSync(path.join(familyCodexDir, 'auth.json'));
+    fs.writeFileSync(path.join(familyCodexDir, 'auth.json'), codexRotated, { mode: 0o600 });
+    fs.chmodSync(sharedCodex, 0o644);
+    fs.chmodSync(sharedSess, 0o644);
+
+    const healOut = runSyncScript();
+    assert.match(healOut, /agy heal:.*promoted=True/);
+    assert.match(healOut, /family-bot:antigravity-oauth-token-unified-session/);
+    assert.match(healOut, /codex heal:.*promoted=True/);
+
+    assert.equal(JSON.parse(fs.readFileSync(sharedAgy, 'utf8')).token.access_token, 'agy-at-2');
+    assert.equal(JSON.parse(fs.readFileSync(sharedCodex, 'utf8')).tokens.refresh_token, 'cx-rt-rotated-2');
+    assert.equal(fs.lstatSync(path.join(familyAgyDir, 'antigravity-oauth-token-unified')).isSymbolicLink(), true);
+    assert.equal(fs.lstatSync(path.join(familyAgyDir, 'antigravity-oauth-token-unified-session')).isSymbolicLink(), true);
+    assert.equal(fs.lstatSync(path.join(familyCodexDir, 'auth.json')).isSymbolicLink(), true);
+    const expectedSharedMode = IS_ROOT ? '0660' : '0600';
+    assert.equal((fs.lstatSync(sharedCodex).mode & 0o7777).toString(8).padStart(4, '0'), expectedSharedMode);
+    assert.equal((fs.lstatSync(sharedSess).mode & 0o7777).toString(8).padStart(4, '0'), expectedSharedMode);
+
+    const nullTsCodex = JSON.stringify({
+      last_refresh: null,
+      tokens: { account_id: 'acct-001', access_token: 'cx-null', refresh_token: 'cx-null-rt' },
+    });
+    fs.unlinkSync(path.join(familyCodexDir, 'auth.json'));
+    fs.writeFileSync(path.join(familyCodexDir, 'auth.json'), nullTsCodex, { mode: 0o600 });
+
+    const agyCrossAcct = JSON.stringify({
+      id_token_email: 'other@example.com',
+      unified: true,
+      token: { access_token: 'agy-bad', refresh_token: 'agy-rt-1', expiry: '2026-12-17T00:00:00Z' },
+    });
+    fs.unlinkSync(path.join(familyAgyDir, 'antigravity-oauth-token-unified'));
+    fs.writeFileSync(path.join(familyAgyDir, 'antigravity-oauth-token-unified'), agyCrossAcct, { mode: 0o600 });
+
+    const escapeDir = path.join(sandbox.tmpDir, 'outside-target');
+    const escapeBotHome = path.join(fx.homeBaseDir, 'escape-bot');
+    fs.mkdirSync(escapeDir, { recursive: true });
+    fs.mkdirSync(escapeBotHome, { recursive: true });
+    fs.writeFileSync(path.join(escapeDir, 'auth.json'), 'sentinel-untouched', { mode: 0o600 });
+    fs.symlinkSync(escapeDir, path.join(escapeBotHome, '.codex'));
+
+    runSyncScript();
+    assert.equal(JSON.parse(fs.readFileSync(sharedCodex, 'utf8')).tokens.refresh_token, 'cx-rt-rotated-2');
+    assert.equal(JSON.parse(fs.readFileSync(sharedAgy, 'utf8')).token.access_token, 'agy-at-2');
+    assert.equal(fs.lstatSync(path.join(escapeDir, 'auth.json')).isSymbolicLink(), false);
+    assert.equal(fs.readFileSync(path.join(escapeDir, 'auth.json'), 'utf8'), 'sentinel-untouched');
+
+    const hijackCodex = JSON.stringify({
+      last_refresh: '2026-12-16T18:00:00Z',
+      tokens: { account_id: 'acct-hijack', access_token: 'cx-bad', refresh_token: 'cx-bad-rt' },
+    });
+    fs.unlinkSync(path.join(familyCodexDir, 'auth.json'));
+    fs.writeFileSync(path.join(familyCodexDir, 'auth.json'), hijackCodex, { mode: 0o600 });
+    runSyncScript();
+    assert.equal(JSON.parse(fs.readFileSync(sharedCodex, 'utf8')).tokens.account_id, 'acct-001');
+    assert.equal(fs.lstatSync(path.join(familyCodexDir, 'auth.json')).isSymbolicLink(), true);
   } finally {
     await sandbox.cleanup();
   }

@@ -286,7 +286,7 @@ Environment=NODE_ENV=production LANG=en_US.UTF-8
 Environment=CLAWBOT_BOTS_DIR=$REPO/bots
 Environment=CLAWBOT_ALERT_CONFIG=$ALERT_CONF
 StateDirectory=clawbot
-StateDirectoryMode=0700
+StateDirectoryMode=0755
 Restart=always
 RestartSec=5
 TimeoutStopSec=15
@@ -299,6 +299,64 @@ UMask=0077
 
 [Install]
 WantedBy=multi-user.target
+EOF
+}
+auth_sync_service_text() {
+  cat <<EOF
+$MARK
+[Unit]
+Description=ClawBot shared CLI auth sync and refresh healer
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=/usr/bin/python3 -I $REPO/deploy/sandbox/clawbot-auth-sync.py
+Environment=CLAWBOT_REPO_DIR=$REPO
+Environment=CLAWBOT_ALERT_CONFIG=$ALERT_CONF
+Environment=CLAWBOT_SYSTEMD_DIR=$SYSTEMD_DIR
+Environment=CLAWBOT_ROOT_HOME=$AGY_FROM
+Environment=CLAWBOT_HOMEBASE=$HOMEBASE
+Environment=CLAWBOT_SHARED_AUTH_DIR=$SHARED_AUTH
+Environment=CLAWBOT_AUTH_GROUP=$AUTH_GROUP
+Environment=CLAWBOT_NODE_BIN=$NODE
+EOF
+}
+auth_sync_path_text() {
+  local b
+  cat <<EOF
+$MARK
+[Unit]
+Description=Watch ClawBot shared CLI auth directories for logins and token refreshes
+
+[Path]
+PathChanged=$AGY_FROM/.gemini/antigravity-cli
+PathChanged=$AGY_FROM/.codex
+PathChanged=$SHARED_AUTH/agy
+PathChanged=$SHARED_AUTH/codex/auth.json
+EOF
+  for b in $ALL_USER_BOTS; do
+    echo "PathChanged=$HOMEBASE/$b/.gemini/antigravity-cli"
+    echo "PathChanged=$HOMEBASE/$b/.codex"
+  done
+  cat <<EOF
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+auth_sync_timer_text() {
+  cat <<EOF
+$MARK
+[Unit]
+Description=Periodically heal ClawBot shared CLI auth symlinks and permissions
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+
+[Install]
+WantedBy=timers.target
 EOF
 }
 script_of() { case $1 in routine) echo routine_server.js ;; forwarder) echo wechat_forwarder.js ;; scheduler) echo scheduler.js ;; esac; }
@@ -642,6 +700,30 @@ do_enable_manager() {
   fi
   return 0
 }
+do_auth_sync_units() {
+  local ext f
+  install -d -m 755 "$SYSTEMD_DIR"
+  for ext in service path timer; do
+    f="$SYSTEMD_DIR/clawbot-auth-sync.$ext"
+    if [ -f "$f" ] && ! grep -q "^$MARK" "$f"; then
+      echo "    ✗ $f 是别的方式装的，不覆盖"
+      return 1
+    fi
+  done
+  auth_sync_service_text > "$SYSTEMD_DIR/clawbot-auth-sync.service"
+  auth_sync_path_text > "$SYSTEMD_DIR/clawbot-auth-sync.path"
+  auth_sync_timer_text > "$SYSTEMD_DIR/clawbot-auth-sync.timer"
+  [ "$SYSTEMD_DIR" = "/etc/systemd/system" ] && systemctl daemon-reload
+  return 0
+}
+do_enable_auth_sync() {
+  do_auth_sync_units || return 1
+  if [ "$SYSTEMD_DIR" = "/etc/systemd/system" ]; then
+    systemctl enable --now clawbot-auth-sync.path clawbot-auth-sync.timer 2>&1 | grep -v '^Created symlink' || true
+    systemctl restart clawbot-auth-sync.path || true
+  fi
+  return 0
+}
 
 plan_prepare() {
   echo
@@ -654,11 +736,12 @@ plan_prepare() {
   step "创建共享凭证目录 $SHARED_AUTH（系统组 $AUTH_GROUP，token 2770/0660，静态配置 ro/ 0750/0640）" "$SHARED_AUTH/{agy,codex,claude,gemini}" do_shared_auth
   step "共享缓存：浏览器和语音模型复制到 $CACHE，只读" "从 $AGY_FROM/.cache 复制，已有的不重复复制" do_cache
   step "写 3 个服务模板到 $SYSTEMD_DIR/（别的方式装的不覆盖）" "clawbot-{routine,forwarder,scheduler}@.service" do_units
+  step "写共享凭证自愈守卫 clawbot-auth-sync.{service,path,timer}" "$SYSTEMD_DIR/clawbot-auth-sync.{service,path,timer}" do_auth_sync_units
   if [ -n "$FIRST_ADMIN_BOT" ] && [ -z "$(owner_bot)" ]; then
     step "告警配置绑定 owner_bot=$FIRST_ADMIN_BOT（权限 0600）" "$ALERT_CONF" do_ensure_owner_bot "$FIRST_ADMIN_BOT"
   fi
   if [ "$MANAGED_MEMORY" = 1 ]; then
-    step "写统一记忆管理服务 clawbot-manager.service（CLAWBOT_MEMORY_MODE=managed）" "$SYSTEMD_DIR/clawbot-manager.service" do_manager_unit
+    step "写统一记忆管理服务 clawbot-manager.service（CLAWBOT_MEMORY_MODE=managed，StateDirectoryMode=0755）" "$SYSTEMD_DIR/clawbot-manager.service" do_manager_unit
   fi
 }
 
@@ -779,6 +862,7 @@ plan_switch() {
       if [ "$MANAGED_MEMORY" = 1 ]; then
         step "启用统一记忆管理服务 clawbot-manager.service" "CLAWBOT_MEMORY_MODE=managed" do_enable_manager
       fi
+      step "启用共享凭证自愈守卫 clawbot-auth-sync.{path,timer}" "监听换号并自愈刷新覆盖的软链接" do_enable_auth_sync
       step "启动 3 个沙箱服务，开机自启" "" do_start "$bot"
     fi
   done
