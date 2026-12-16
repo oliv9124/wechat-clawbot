@@ -1,5 +1,9 @@
 import crypto from 'node:crypto';
+import dns from 'node:dns';
 import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
+import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
@@ -588,11 +592,269 @@ export async function uploadAndSendWechatFile(toUserId, contextToken, filePath, 
   return sendData;
 }
 
-// 微信 CDN 偶尔不回下载凭证：11-18 一个机器人发 4.7 MB 的抖音视频，第一次没回，直接降级成了 mp4 文件，
-// 14 分钟后同一个文件一次就传上了。所以没传上就换一个上传链接重传，一共最多 3 次，中间等 2 秒、5 秒（环境变量仅供测试）
+// 微信 CDN 偶尔不回下载凭证或晚高峰直连回国严重丢包：
+// - 11-18 一个机器人发 4.7 MB 抖音视频，第一次没回凭证，直接降级成了 mp4 文件，14 分钟后一次就传上了；
+// - 12-15 晚高峰发 66.4 MB 视频，本机到部分电信 CDN IP 丢包 20%~25%、上传掉到 ~80 KB/s，
+//   用 Node 内置 fetch 整包上传撞上了 undici 默认 300 秒 headersTimeout，连等 3 次 15 分钟全部 fetch failed，
+//   降级文件通道重连换到通畅节点后 63 秒就传完。
+// 因此：
+// 1. 改用 node:http/https 分块流式上传，绕开 undici 300s 隐式总时限，并把真实 err.cause 打进日志；
+// 2. 重试时轮询该域名的多个 IPv4 A 记录，避免连续 3 次撞同一个拥塞节点；
+// 3. 大文件（>= 4 MB）在前 N-1 次尝试开启低速熔断，持续慢速则提前断开换节点；末次尝试关闭低速熔断、放宽总超时稳妥传完。
+const envPosNumber = (name, fallback) => {
+  const n = Number(process.env[name]);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+};
+const envNonNegNumber = (name, fallback) => {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
+};
 const CDN_RETRY_WAIT_MS = String(process.env.CLAWBOT_CDN_RETRY_WAIT_MS || '2000,5000').split(',').map(Number).filter((n) => n >= 0);
+const CDN_STALL_MIN_BYTES = envPosNumber('CLAWBOT_CDN_STALL_MIN_BYTES', 4 * 1024 * 1024);
+const CDN_MIN_SPEED_BPS = envNonNegNumber('CLAWBOT_CDN_MIN_SPEED_BPS', 200 * 1024);
+const CDN_STALL_WARMUP_MS = envNonNegNumber('CLAWBOT_CDN_STALL_WARMUP_MS', 15_000);
+const CDN_STALL_WINDOW_MS = envPosNumber('CLAWBOT_CDN_STALL_WINDOW_MS', 20_000);
+const CDN_IDLE_TIMEOUT_MS = envPosNumber('CLAWBOT_CDN_IDLE_TIMEOUT_MS', 30_000);
+const CDN_RESPONSE_TIMEOUT_MS = envPosNumber('CLAWBOT_CDN_RESPONSE_TIMEOUT_MS', 90_000);
+const CDN_CHUNK_BYTES = 64 * 1024;
 
-async function uploadBufferToCdnOnce(buf, media_type, toUserId, config, noNeedThumb) {
+// 把 Node fetch / 网络异常的底层 cause（如 UND_ERR_HEADERS_TIMEOUT、ECONNRESET）拼出来，避免日志只剩干巴巴的 "fetch failed"
+export function formatNetworkError(err) {
+  if (!err) return '未知错误';
+  const parts = [];
+  let cur = err;
+  let depth = 0;
+  while (cur && depth < 4) {
+    const code = cur.code ? String(cur.code) : '';
+    const msg = cur.message ? String(cur.message) : '';
+    const piece = code && msg && !msg.includes(code) ? `${code}: ${msg}` : (msg || code);
+    if (piece && !parts.includes(piece)) parts.push(piece);
+    cur = cur.cause;
+    depth += 1;
+  }
+  return parts.join(' <- ') || String(err);
+}
+
+async function resolveCdnIps(hostname) {
+  if (!hostname || net.isIP(hostname)) return [];
+  try {
+    const ips = [...new Set(await dns.promises.resolve4(hostname))];
+    if (ips.length <= 1) return [];
+    const shuffled = [...ips];
+    for (let i = shuffled.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+    }
+    return shuffled;
+  } catch {
+    return [];
+  }
+}
+
+// 分块流式 POST 到微信 CDN：支持绑定单个 CDN IP（保持原 Host 与 TLS SNI）、低速熔断、独立响应头超时与动态总超时
+export function postBufferToCdn(targetUrl, ciphertext, { pinnedIp = null, allowLowSpeedAbort = false } = {}) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(targetUrl);
+    const isHttps = u.protocol === 'https:';
+    const mod = isHttps ? https : http;
+    const hostname = u.hostname.replace(/^\[|\]$/g, '');
+    const totalBytes = ciphertext.length;
+    // 末次/大图放宽总超时：最低 180 秒，按 64 KB/s 保底估算再加响应等待，封顶 15 分钟
+    const totalTimeoutMs = Math.min(900_000, Math.max(180_000, Math.ceil(totalBytes / (64 * 1024)) * 1000 + CDN_RESPONSE_TIMEOUT_MS));
+
+    let settled = false;
+    let uploadFinished = false;
+    let responseReceived = false;
+    let socketRef = null;
+    let startBytesWritten = 0;
+    let startedAt = 0;
+    const samples = []; // [{ t, bytes }]
+    let stallTimer = null;
+    let responseTimer = null;
+    let totalTimer = null;
+
+    const cleanup = () => {
+      if (stallTimer) clearInterval(stallTimer);
+      if (responseTimer) clearTimeout(responseTimer);
+      if (totalTimer) clearTimeout(totalTimer);
+      stallTimer = null;
+      responseTimer = null;
+      totalTimer = null;
+    };
+
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      try {
+        req.destroy();
+      } catch {}
+      reject(err);
+    };
+
+    // 禁用全局 keep-alive 连接池：Node 22 默认开启 keepAlive 且连接池键不区分 opts.lookup，
+    // 复用旧连接会导致重试切换 pinnedIp 失效，直接撞回刚出错的同一个 CDN 节点。
+    const opts = {
+      protocol: u.protocol,
+      hostname,
+      port: u.port || (isHttps ? 443 : 80),
+      path: `${u.pathname}${u.search}`,
+      method: 'POST',
+      agent: false,
+      headers: {
+        Host: u.host,
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': totalBytes,
+      },
+      ...(isHttps && !net.isIP(hostname) ? { servername: hostname } : {}),
+    };
+
+    if (pinnedIp) {
+      opts.lookup = (_host, lookupOpts, cb) => {
+        const callback = typeof lookupOpts === 'function' ? lookupOpts : cb;
+        const family = net.isIP(pinnedIp) || 4;
+        if (lookupOpts && typeof lookupOpts === 'object' && lookupOpts.all) {
+          callback(null, [{ address: pinnedIp, family }]);
+        } else {
+          callback(null, pinnedIp, family);
+        }
+      };
+    }
+
+    const req = mod.request(opts, (res) => {
+      // 响应头已到达：立刻停止低速检测与响应头超时，并恢复空闲超时防止读响应体挂起
+      responseReceived = true;
+      if (stallTimer) {
+        clearInterval(stallTimer);
+        stallTimer = null;
+      }
+      if (responseTimer) {
+        clearTimeout(responseTimer);
+        responseTimer = null;
+      }
+      req.setTimeout(CDN_IDLE_TIMEOUT_MS);
+
+      const status = res.statusCode || 0;
+      const headers = res.headers || {};
+      res.resume();
+      res.on('end', () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        // 服务端若在上传中途提前返回错误响应，销毁未写完的请求避免连接悬挂
+        if (!req.writableEnded) {
+          try {
+            req.destroy();
+          } catch {}
+        }
+        resolve({ status, headers });
+      });
+      res.on('error', fail);
+      res.on('close', () => {
+        if (!settled && !res.complete) {
+          const err = new Error(`CDN 响应连接提前关闭${pinnedIp ? `（节点 ${pinnedIp}）` : ''}`);
+          err.code = 'CDN_RESPONSE_CLOSED';
+          fail(err);
+        }
+      });
+    });
+
+    req.on('error', fail);
+
+    req.on('timeout', () => {
+      const err = new Error(`CDN 上传连接空闲超时（${Math.round(CDN_IDLE_TIMEOUT_MS / 1000)}s 无进展${pinnedIp ? `，节点 ${pinnedIp}` : ''}）`);
+      err.code = 'CDN_IDLE_TIMEOUT';
+      fail(err);
+    });
+    req.setTimeout(CDN_IDLE_TIMEOUT_MS);
+
+    totalTimer = setTimeout(() => {
+      const err = new Error(`CDN 上传超过总时限（${Math.round(totalTimeoutMs / 1000)}s${pinnedIp ? `，节点 ${pinnedIp}` : ''}）`);
+      err.code = 'CDN_TOTAL_TIMEOUT';
+      fail(err);
+    }, totalTimeoutMs);
+
+    req.on('socket', (sock) => {
+      socketRef = sock;
+      const onReady = () => {
+        if (startedAt) return;
+        startedAt = Date.now();
+        startBytesWritten = sock.bytesWritten || 0;
+        samples.push({ t: startedAt, bytes: 0 });
+      };
+      if (isHttps) sock.once('secureConnect', onReady);
+      else sock.once('connect', onReady);
+      if (!sock.connecting) onReady();
+    });
+
+    if (allowLowSpeedAbort && totalBytes >= CDN_STALL_MIN_BYTES && CDN_MIN_SPEED_BPS > 0) {
+      const checkIntervalMs = Math.max(1000, Math.min(5000, Math.floor(CDN_STALL_WINDOW_MS / 4)));
+      stallTimer = setInterval(() => {
+        if (settled || uploadFinished || !startedAt || !socketRef) return;
+        const now = Date.now();
+        const sent = Math.max(0, (socketRef.bytesWritten || 0) - startBytesWritten);
+        samples.push({ t: now, bytes: sent });
+        const cutoff = now - CDN_STALL_WINDOW_MS;
+        while (samples.length > 2 && samples[1].t <= cutoff) samples.shift();
+
+        if (now - startedAt < CDN_STALL_WARMUP_MS) return;
+        const oldest = samples[0];
+        const spanMs = now - oldest.t;
+        if (spanMs < CDN_STALL_WINDOW_MS * 0.8) return;
+
+        const bps = ((sent - oldest.bytes) * 1000) / spanMs;
+        const remaining = Math.max(0, totalBytes - sent);
+        const estRemainSec = bps > 0 ? remaining / bps : Infinity;
+        // 速度低于下限且按当前速度剩余还要超过 90 秒：果断中止换下一个 CDN 节点
+        if (bps < CDN_MIN_SPEED_BPS && estRemainSec > 90) {
+          const kbps = (bps / 1024).toFixed(1);
+          const err = new Error(`CDN 上传过慢（约 ${kbps} KB/s${pinnedIp ? `，节点 ${pinnedIp}` : ''}），提前中断切换节点`);
+          err.code = 'CDN_LOW_SPEED';
+          fail(err);
+        }
+      }, checkIntervalMs);
+    }
+
+    req.on('finish', () => {
+      uploadFinished = true;
+      if (stallTimer) {
+        clearInterval(stallTimer);
+        stallTimer = null;
+      }
+      if (!settled && !responseReceived) {
+        // 数据已写完，改由独立的响应头超时（默认 90s）接管，避免被 30s 上传空闲超时提前掐断
+        req.setTimeout(0);
+        responseTimer = setTimeout(() => {
+          const err = new Error(`CDN 数据已发完但等待响应头超时（${Math.round(CDN_RESPONSE_TIMEOUT_MS / 1000)}s${pinnedIp ? `，节点 ${pinnedIp}` : ''}）`);
+          err.code = 'CDN_RESPONSE_TIMEOUT';
+          fail(err);
+        }, CDN_RESPONSE_TIMEOUT_MS);
+      }
+    });
+
+    // 分片写入，配合背压事件避免一次性把上百 MB 塞进内存写队列
+    let offset = 0;
+    const pump = () => {
+      while (!settled && offset < totalBytes) {
+        const end = Math.min(offset + CDN_CHUNK_BYTES, totalBytes);
+        const chunk = ciphertext.subarray(offset, end);
+        offset = end;
+        if (!req.write(chunk)) {
+          req.once('drain', pump);
+          return;
+        }
+      }
+      if (!settled && offset >= totalBytes) {
+        req.end();
+      }
+    };
+    pump();
+  });
+}
+
+async function uploadBufferToCdnOnce(buf, media_type, toUserId, config, noNeedThumb, { attempt = 0, ipsByHost = null, allowLowSpeedAbort = false } = {}) {
   const baseUrl = config.base_url || 'https://ilinkai.weixin.qq.com';
   const token = config.bot_token;
 
@@ -643,16 +905,26 @@ async function uploadBufferToCdnOnce(buf, media_type, toUserId, config, noNeedTh
   const cipher = crypto.createCipheriv('aes-128-ecb', aeskeyBuffer, null);
   const ciphertext = Buffer.concat([cipher.update(buf), cipher.final()]);
 
-  const cdnRes = await fetch(targetUrl, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/octet-stream' },
-    body: new Uint8Array(ciphertext),
-  });
+  // 大文件（或小文件重试时）按实际上传域名懒解析多个 A 记录，轮换不同节点 IP（不影响 localhost / 纯 IP 测试地址）
+  let pinnedIp = null;
+  if (ipsByHost && (ciphertext.length >= CDN_STALL_MIN_BYTES || attempt > 0)) {
+    const targetHost = new URL(targetUrl).hostname;
+    if (!ipsByHost.has(targetHost)) {
+      ipsByHost.set(targetHost, await resolveCdnIps(targetHost));
+    }
+    const hostIps = ipsByHost.get(targetHost);
+    if (hostIps && hostIps.length > 1) {
+      pinnedIp = hostIps[attempt % hostIps.length];
+    }
+  }
 
-  const downloadParam = cdnRes.headers.get('x-encrypted-param');
+  const cdnRes = await postBufferToCdn(targetUrl, ciphertext, { pinnedIp, allowLowSpeedAbort });
+
+  const rawParam = cdnRes.headers['x-encrypted-param'];
+  const downloadParam = Array.isArray(rawParam) ? rawParam[0] : rawParam;
   if (!downloadParam) {
     // 带上 HTTP 状态和 CDN 给的原因，下次再出现好查
-    const why = String(cdnRes.headers.get('x-error-message') || '').slice(0, 100);
+    const why = String(cdnRes.headers['x-error-message'] || '').slice(0, 100);
     throw new Error(`CDN 上传未返回 x-encrypted-param 下载凭证（HTTP ${cdnRes.status}${why ? `，${why}` : ''}）`);
   }
 
@@ -672,14 +944,17 @@ async function uploadBufferToCdnOnce(buf, media_type, toUserId, config, noNeedTh
  */
 export async function uploadBufferToCdn(buf, media_type, toUserId, overrideConfig, { noNeedThumb = true } = {}) {
   const config = overrideConfig || loadConfig();
+  const ipsByHost = new Map();
+  const totalAttempts = CDN_RETRY_WAIT_MS.length + 1;
   let lastErr = null;
-  for (let attempt = 0; attempt <= CDN_RETRY_WAIT_MS.length; attempt++) {
+  for (let attempt = 0; attempt < totalAttempts; attempt++) {
     if (attempt > 0) {
-      console.warn(`[CDN 上传没成功，${CDN_RETRY_WAIT_MS[attempt - 1] / 1000} 秒后换个上传链接再传（第 ${attempt + 1} 次）]: ${lastErr.message}`);
+      console.warn(`[CDN 上传没成功，${CDN_RETRY_WAIT_MS[attempt - 1] / 1000} 秒后换个上传链接再传（第 ${attempt + 1} 次）]: ${formatNetworkError(lastErr)}`);
       await new Promise((r) => setTimeout(r, CDN_RETRY_WAIT_MS[attempt - 1]));
     }
+    const allowLowSpeedAbort = attempt < totalAttempts - 1;
     try {
-      return await uploadBufferToCdnOnce(buf, media_type, toUserId, config, noNeedThumb);
+      return await uploadBufferToCdnOnce(buf, media_type, toUserId, config, noNeedThumb, { attempt, ipsByHost, allowLowSpeedAbort });
     } catch (err) {
       lastErr = err;
     }
@@ -800,8 +1075,8 @@ export async function uploadAndSendWechatVideo(toUserId, contextToken, videoPath
   } catch (err) {
     // 回复凭证全用满了：换成文件发也一样会被拒，直接报出去
     if (isPrepareFailed(err)) throw err;
-    console.warn(`[原生视频消息发送异常，安全降级为文件卡片发送]:`, err.message);
+    console.warn(`[原生视频消息发送异常，安全降级为文件卡片发送]:`, formatNetworkError(err));
     const sent = await uploadAndSendWechatFile(toUserId, contextToken, videoPath, config, opts);
-    return { ...sent, fallback: err.message };
+    return { ...sent, fallback: formatNetworkError(err) };
   }
 }
