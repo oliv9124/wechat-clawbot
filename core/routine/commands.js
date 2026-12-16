@@ -81,9 +81,6 @@ export function allowedBrains(rawConfig = {}) {
     if (normalized.length > 0) return normalized;
   }
   const def = defaultBrainId(rawConfig);
-  if (rawConfig?.role === 'user') {
-    return rawConfig.codex_brain === true ? [...new Set([def, 'codex'])] : [def];
-  }
   return rawConfig?.codex_brain ? [...new Set([def, 'codex'])] : [def];
 }
 
