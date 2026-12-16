@@ -470,7 +470,7 @@ export function runClaude(promptText, conversationId = null, freshPrompt = null,
             .catch(reject);
         }
 
-        const kind = classifyClaudeFailure(combined, { timedOut: timedOut || signal === 'SIGTERM' });
+        const kind = classifyClaudeFailure(combined, { timedOut: Boolean(timedOut && !streamState.lineOverflow) });
         const summary = (
           streamState.errorText
           || streamState.assistantError
