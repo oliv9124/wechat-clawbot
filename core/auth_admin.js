@@ -917,8 +917,13 @@ export function runDoctor(pathOverrides = {}) {
     const hasWorldAccess = (modeNum & 0o007) !== 0;
     const hasGroupWrite = (modeNum & 0o020) !== 0;
     const adminHasGroupAccess = bot.role === 'admin' && (modeNum & 0o077) !== 0;
-    if (hasWorldAccess || hasGroupWrite || adminHasGroupAccess) {
-      unsafeConfigs.push(`${bot.name}(${bot.configMode})`);
+    const nonRootOwner = paths.uid === 0 && bot.configUid !== 0;
+    if (hasWorldAccess || hasGroupWrite || adminHasGroupAccess || nonRootOwner) {
+      unsafeConfigs.push(
+        nonRootOwner
+          ? `${bot.name}(uid=${bot.configUid},mode=${bot.configMode})`
+          : `${bot.name}(${bot.configMode})`,
+      );
     }
   }
   checks.push({
