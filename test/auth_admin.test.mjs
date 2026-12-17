@@ -918,7 +918,9 @@ test('clawbot-auth-sync.py heals agy unified+session drift, promotes rotated Cod
       'bash',
       [
         '-c',
-        `eval "$(sed '/^case "\\$MODE" in/,$d' "$1")"
+        `script_path="$1"
+set -- plan
+eval "$(sed '/^case "\\$MODE" in/,$d' "$script_path")"
 echo "===MANAGER==="
 manager_unit_text
 echo "===SYNC_SERVICE==="
@@ -1067,6 +1069,84 @@ auth_sync_timer_text`,
     runSyncScript();
     assert.equal(JSON.parse(fs.readFileSync(sharedCodex, 'utf8')).tokens.account_id, 'acct-001');
     assert.equal(fs.lstatSync(path.join(familyCodexDir, 'auth.json')).isSymbolicLink(), true);
+  } finally {
+    await sandbox.cleanup();
+  }
+});
+
+test('runDoctor enforces root ownership of config.json when running as uid 0', async () => {
+  const sandbox = createSandboxEnv();
+  try {
+    const fx = createFixtureLayout(sandbox);
+    const family = addBot({ name: 'family-bot', role: 'user', ...fx.paths });
+    fs.chmodSync(family.configPath, 0o640);
+
+    if (IS_ROOT) {
+      const initialAsRoot = runDoctor({
+        ...fx.paths,
+        uid: 0,
+        isContainer: false,
+        envPath: fx.cliEnv().PATH,
+      });
+      assert.equal(initialAsRoot.ok, true);
+      assert.equal(initialAsRoot.checks.find((c) => c.id === 'config_permissions')?.status, 'ok');
+
+      fs.chownSync(family.configPath, 65534, 65534);
+      fs.chmodSync(family.configPath, 0o640);
+    }
+
+    const nonRootUid = fs.statSync(family.configPath).uid;
+    assert.notEqual(nonRootUid, 0);
+
+    const flaggedAsRoot = runDoctor({
+      ...fx.paths,
+      uid: 0,
+      isContainer: false,
+      envPath: fx.cliEnv().PATH,
+    });
+    assert.equal(flaggedAsRoot.ok, false);
+    const permCheck = flaggedAsRoot.checks.find((c) => c.id === 'config_permissions');
+    assert.equal(permCheck?.status, 'error');
+    assert.match(permCheck?.summary || '', new RegExp(`family-bot\\(uid=${nonRootUid},mode=0640\\)`));
+    assert.deepEqual(permCheck?.detail, [`family-bot(uid=${nonRootUid},mode=0640)`]);
+
+    const allowedAsNonRoot = runDoctor({
+      ...fx.paths,
+      uid: nonRootUid,
+      isContainer: false,
+      envPath: fx.cliEnv().PATH,
+    });
+    assert.equal(allowedAsNonRoot.ok, true);
+    assert.equal(allowedAsNonRoot.checks.find((c) => c.id === 'config_permissions')?.status, 'ok');
+
+    fs.chmodSync(family.configPath, 0o644);
+    const badModeAsNonRoot = runDoctor({
+      ...fx.paths,
+      uid: nonRootUid,
+      isContainer: false,
+      envPath: fx.cliEnv().PATH,
+    });
+    assert.equal(badModeAsNonRoot.ok, false);
+    const badModeCheck = badModeAsNonRoot.checks.find((c) => c.id === 'config_permissions');
+    assert.equal(badModeCheck?.status, 'error');
+    assert.deepEqual(badModeCheck?.detail, ['family-bot(0644)']);
+    fs.chmodSync(family.configPath, 0o640);
+
+    if (IS_ROOT) {
+      fs.chownSync(family.configPath, 0, 0);
+      fs.chmodSync(family.configPath, 0o640);
+
+      const restoredAsRoot = runDoctor({
+        ...fx.paths,
+        uid: 0,
+        isContainer: false,
+        envPath: fx.cliEnv().PATH,
+      });
+      assert.equal(restoredAsRoot.ok, true);
+      const restoredCheck = restoredAsRoot.checks.find((c) => c.id === 'config_permissions');
+      assert.equal(restoredCheck?.status, 'ok');
+      assert.deepEqual(restoredCheck?.detail, []);
+    }
   } finally {
     await sandbox.cleanup();
   }
