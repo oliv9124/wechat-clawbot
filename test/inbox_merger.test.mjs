@@ -132,3 +132,41 @@ test('media download markers track per-user in-flight downloads, expire by age, 
   clearMediaDownloading(activeMarker);
   assert.equal(hasMediaDownloading('user_001'), false);
 });
+
+test('mergeTasks and buildTurnPrompts preserve voice_files metadata without breaking instant commands', async () => {
+  const { buildTurnPrompts } = await import('../core/brains/index.js');
+  const { isInstantMessage, mergeTasks } = await import('../core/routine/merger.js');
+  assert.equal(isInstantMessage('查额度'), true);
+  const merged = mergeTasks([
+    {
+      message_id: 'm1',
+      from_user_id: 'u1',
+      message_text: '今天天气真不错',
+      context_token: 'ct1',
+      voice_files: [{ path: '/tmp/demo-bot/data/downloads/wechat/wx_1.silk', text: '今天天气真不错' }],
+    },
+    {
+      message_id: 'm2',
+      from_user_id: 'u1',
+      message_text: '用刚才那条语音的声音读一段话',
+      context_token: 'ct2',
+    },
+  ], '用户');
+  assert.equal(merged.voice_files?.length, 1);
+  assert.equal(merged.voice_files[0].path, '/tmp/demo-bot/data/downloads/wechat/wx_1.silk');
+
+  const pWithVoice = buildTurnPrompts({
+    brainId: 'agy',
+    currentConvId: null,
+    messageText: merged.message_text,
+    voiceFiles: merged.voice_files,
+  });
+  assert.match(pWithVoice.promptTail, /\[本轮用户微信语音原文件: \/tmp\/demo-bot\/data\/downloads\/wechat\/wx_1\.silk/);
+
+  const pPlain = buildTurnPrompts({
+    brainId: 'agy',
+    currentConvId: null,
+    messageText: '普通文本消息',
+  });
+  assert.doesNotMatch(pPlain.promptTail, /本轮用户微信语音原文件/);
+});

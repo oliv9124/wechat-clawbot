@@ -886,7 +886,7 @@ export function runDoctor(pathOverrides = {}) {
         summary: `owner_bot "${status.ownerBot}" does not match any configured bot`,
         detail: status.alertConfigPath,
       });
-    } else if (ownerEntry.role !== 'admin') {
+    } else if (ownerEntry.role !== 'admin' && ownerEntry.isolationMode !== 'systemd-sandbox') {
       checks.push({
         id: 'owner_bot',
         status: 'error',
@@ -897,7 +897,9 @@ export function runDoctor(pathOverrides = {}) {
       checks.push({
         id: 'owner_bot',
         status: 'ok',
-        summary: `owner_bot bound to admin bot "${status.ownerBot}"`,
+        summary: ownerEntry.role === 'admin'
+          ? `owner_bot bound to admin bot "${status.ownerBot}"`
+          : `owner_bot bound to sandboxed bot "${status.ownerBot}"`,
         detail: status.alertConfigPath,
       });
     }

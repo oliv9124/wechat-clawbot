@@ -1,46 +1,60 @@
-# core：所有机器人共用的程序
+# `core/` 核心运行时模块说明
 
-每个机器人的进程都以自己的目录（`bots/<名字>/`）作为工作目录启动，`core/` 里的程序从工作目录读这个机器人的 `config.json`、`MEMORY.md`、`tasks.js`、`topics.json`，运行数据写进它的 `data/`。
+本目录包含所有机器人共用的 Node.js 核心程序。每个机器人实例以各自的 `bots/<name>/` 为当前工作目录（`cwd`）启动 `wechat_forwarder.js`、`routine_server.js` 与 `scheduler.js` 三个进程；多实例宿主机还可运行全局 `manager.js` 与 `monitor.js`。
 
-## 模块
+## 模块职责速查
+
+### 顶层服务与基础设施
 
 | 文件 | 职责 |
 | :--- | :--- |
-| `routine_server.js` | 按顺序处理收件箱里的消息，调用智能体（`agy`）生成回复，发送文字、图片、视频卡片和文件。等待期间每 20 秒重发"正在输入"，90 秒还没结果就先回一句"在后台接着弄"；长任务占着主会话时，这段时间的新消息共用一个临时会话（来回聊接得上）；主会话每天 03:30 后换新，上一次回复时已经超过 8 万 token 也提前换，开新会话时最近两条回复带全文；这时问"咋样了""好了吗"这类进度，直接回已经跑了多久，不另开会话。回复里提到的图片、视频、文件同一个 1 小时内只自动发一次（说"再发""没收到"时照发）。也处理「清除记忆」「记忆改动」「撤销记忆 N」 |
-| `wechat_forwarder.js` | 长轮询微信 iLink，只接收绑定用户的消息，下载解密图片、语音、文件后写进收件箱。启动时接着 `data/state/forwarder.json` 里的读取位置收；没有读取位置只能从头收时（新装、重新扫码），启动前 10 分钟以前的旧消息只记日志、不处理 |
-| `inbox.js` | 收件箱 `data/inbox/`：先落盘再处理，进程重启或崩溃都不丢消息 |
-| `wechat_reply.js` | 微信 iLink 通信：发文字、"正在输入"、图片、视频卡片和文件；读写配置和运行状态（原子写入） |
-| `scheduler.js` | 定时任务（`tasks.js`，改了约 10 秒自动生效，写坏了继续按上一份能用的跑）、随口提醒（`data/reminders.json`，标了 `"ai": true` 的到点现查现写）、凌晨 3 点整理昨天的聊天、存记忆版本、早间"记忆变动"；发出去的定时消息和提醒也记进当天的按天日志，机器人聊天时看得到自己发过什么 |
-| `memory_config.js` | 记忆的公共设置：专题配置、"会话已重置"标记、长度上限 |
-| `memory_history.js` | 记忆历史：存版本、生成"记忆变动"汇报、按条撤销；也是命令行工具（见下） |
-| `ai_copy.js` | 给 `tasks.js` 用的文案生成（`callAiCopy`），默认最多等 90 秒；要联网查资料的可以传更长的 `timeoutMs` |
-| `weather.js` | 实时天气（Open-Meteo，不需要 Key），拿不到就如实说 |
-| `login.js` | 扫码绑定微信：只有扫码的那个微信能使用机器人 |
-| `agent_health.js` | 判断每次调用智能体的结果（成功 / 登录失效 / 超时 / 出错），记到 `data/state/agent_*.json` 供告警使用 |
-| `alert.js` | 各进程把出的问题记到 `data/alerts/`，由监控统一去重、发送；只记问题类型和原因，不记消息内容 |
-| `monitor.js` | 告警监控：检查所有机器人，经各自的微信（和邮件）通知 |
-| `send_mail.py` | 发告警邮件（Python 自带 smtplib），授权码从标准输入传入 |
+| `wechat_forwarder.js` | 轮询微信 iLink 收取消息，解密下载语音（`SILK_V3` / `OPUS 48kHz`）、图片、视频与文件，落盘至 `data/inbox/pending/` 后通知本地 `routine_server.js` |
+| `routine_server.js` | 监听 `127.0.0.1:<port>`（校验随机 Bearer 密钥），编排消息合并、四层记忆注入、多大脑调用、>90 秒后台任务转交与异常遥测记录 |
+| `scheduler.js` | 10 秒热加载 `tasks.js` 与 `data/reminders.json`，管理微信 24 小时主动推送窗口，每日凌晨 `03:00` 触发睡眠记忆整理与夜间分级自进化 |
+| `manager.js` | 宿主机多实例管理守护进程：每 60 秒将各实例记忆与配置变更提交至 `/var/lib/clawbot/memory-history/<bot>`，并异步处理 `owner_bot` 发起的跨实例查看改动、撤销与提案审批 |
+| `monitor.js` | 每 30 秒巡检所有实例心跳、登录状态、定时任务漏发、systemd 服务健康度与工作区洁净度，按 6 小时去重窗口经微信或邮件告警 |
+| `wechat_reply.js` | 微信 iLink 发送封装：文本清洗、图片、文件及 Type 5 原生视频卡片（流式分块 CDN 上传、IP 轮换与低速熔断重试） |
+| `inbox.js` | 基于磁盘原子重命名的持久化收件箱队列（`pending/` -> `processing/` -> 完成清理或移入 `failed/`） |
+| `login.js` | 终端二维码扫码绑定单一授权微信号，原子写入 `config.json` 并锁定文件权限 |
 
-## 记忆
+### 多大脑、配额与菜单 (`core/brains/` 及配套模块)
 
-- 记忆分四块：核心档案 `MEMORY.md` 每条消息都带，上限 3000 字；专题 `data/memory/topics/*.md` 在这条消息或之前两条用户消息提到 `topics.json` 里的关键词时才带，每条消息最多两本，每本上限 5000 字；资料库 `data/memory/library/` 平时不带，智能体需要细节时自己去读；大事记 `data/memory/timeline/YYYY-MM.md` 问到以前的事才带。超过上限照常全部带上，凌晨整理时把旧条目原样搬去资料库。
-- 凌晨 3 点整理昨天的聊天：昨天没聊天就跳过；全天对话按 12000 字一段分段整理（最多 8 段），每段都重新读一遍当前记忆；整理在后台跑，不耽误定时任务和提醒。每段只调用一次智能体：它不碰文件，只交一张改动清单（改哪一条、加在哪、资料库和大事记写什么），程序照着在副本上改、核对过才换上去；想让整理单独用某个模型，设环境变量 `CLAWBOT_CONSOLIDATION_MODEL`（比如 `gemini-3.8-flash-medium`）。
-- 记忆历史：调度器每分钟检查一次，记忆文件有改动、并且 2 分钟没再动，就存一版到 `data/memory-history/<名字>/`（git 库，需要装 git），标明是"聊天时"还是"凌晨整理"改的。`tasks.js` 里标了 `memoryDigest: true` 的任务发完，另发一条"记忆变动"（长的一行按句比较，只列加了、删了、改了的那几句）；没发出去就留到下一次一起列。早间播报因为微信不让发而没送达的，对方当天回消息时补发一次（注明原本的时间），过了当天就不补。
-- 微信里：「记忆改动」看完整清单，「撤销记忆 2」「撤销记忆 1 3」「撤销记忆 全部」按条撤销。这几句由程序直接处理，不经过智能体，回复不写进聊天记录；那段内容后来又改过就不撤，并说明原因。
-- 命令行：`node core/memory_history.js log <名字>` 看版本，`show <名字> <版本>` 看那一版改了什么，`restore <名字> <版本|YYYY-MM-DD>` 把记忆整体恢复到那一版（恢复前后都会存一版）。
-- 设环境变量 `CLAWBOT_MEMORY_MODE=off` 可以关掉记忆历史。
+| 文件 | 职责 |
+| :--- | :--- |
+| `brains/index.js` | 四类大脑统一调度入口、跨大脑提示词组装（`<bot_rules>` 哈希同步与 `voice_files` 语音原文件元数据注入）及容灾切换编排 |
+| `brains/agy.js` | Google Antigravity CLI 适配器（`stdin` `stream-json` 有状态会话） |
+| `brains/codex.js` | OpenAI Codex CLI 适配器（`exec resume --json` 有状态线程与推理档位控制） |
+| `brains/claude.js` | Claude Code 适配器（`stream-json --resume` 与推理强度切换） |
+| `brains/gemini.js` | Gemini CLI 适配器（自动探测 `--resume` JSON 能力或降级为 5 轮滑窗加四层记忆重放） |
+| `brains/failover.js` | 对称式大脑配额熔断器：`429` 冷却期零子进程预跳过、自动切副脑与恢复时间点自动归位 |
+| `brain_menu.js` | 微信内 `大脑`、`模型`、`推理强度` 编号菜单状态机（5 分钟有效期） |
+| `quota.js` | 各大脑剩余配额与重置时间实时读取解析 |
+| `auth_admin.js` | `/var/lib/clawbot/auth/<brain>/` 共享凭证库同步、软链接巡检与安全登出实现 |
+| `ai_copy.js` | 定时任务短文案润色封装（默认显式指定轻量模型 `gemini-4-hydrogen-medium`，模型不可用时自动回退账号默认模型，配额冷却期零子进程降级至预设文案） |
+| `agent_health.js` | `agy` `stream-json` 输入输出协议解析与 `routine` / `scheduler` 最近调用健康度记录 |
 
-## 告警
+### 四层记忆、遥测与夜间自进化 (`core/routine/` 及配套模块)
 
-- `monitor.js` 每 30 秒检查一次 `bots/` 下所有机器人：各进程记下的问题（微信登录过期、定时任务或提醒没发出去、凌晨整理失败、消息处理失败、回复没发出去、存记忆版本失败、`tasks.js` 写坏了 / 已恢复）、智能体登录失效或连续失败、调度器没有心跳、定时任务到点没发（运行中才加上、加上时已经过了点的不算）；用 systemd 托管时还会检查服务是否反复崩溃或停了。
-- 每个机器人的问题经它自己的微信发给它的用户。同一问题 6 小时内只通知一次，一直没好的过了 6 小时再提醒，恢复时发"已恢复"。机器人自己登录过期时发不了微信，配置了邮件就只发邮件。
-- 配置（可选）：项目目录的 `alert.json`（或 `/etc/clawbot/alert.json`），`dedupe_hours` 是去重窗口，邮件部分用 `bash deploy/set_alert_email.sh` 填写。测试：`node core/monitor.js --test`（只测一个渠道加 `wechat` 或 `email`）。
+| 文件 | 职责 |
+| :--- | :--- |
+| `routine/merger.js` | 突发连续消息等待窗口合并（纯文本、含下载中媒体与语音路径聚合） |
+| `routine/memory_loader.js` | 加载 `MEMORY.md`、按关键词/Markdown 标题/资料库文件名打分挂载最多 2 本专题、加载按月大事记与 `.agents/rules/*.md` |
+| `routine/commands.js` | 微信内置控制口令解析（大脑/模型/额度/清除记忆/设置凭证/查看改动/撤销/提案） |
+| `routine/delivery.js` | 回复文本分段、本地 `file://` 媒体提取、180 秒内存去重与实例路径越界防护 |
+| `routine/proposals.js` | 自进化提案序列化、L1 静态安全防火墙、原子无软链接写入、规则命中计数（`recordActiveRuleHits`）与审批状态机 |
+| `memory_config.js` | 记忆字数预算常量（`MEMORY.md <= 3000` 字、单本专题 `<= 5000` 字） |
+| `memory_slim.js` | 凌晨记忆整理改动清单解析、只搬不删校验、`📌` 置顶保护与超限归档 |
+| `memory_history.js` | 独立模式与托管模式（`managed`）记忆 Git 版本库、早 `06:00` 极简 3 秒变动简报（含未恢复探针拦截单次提醒）与按编号回滚 |
+| `telemetry.js` | 聊天侧异常遥测边车：无感采集 `user_correction`（含反问纠错识别）、`tool_error`、`topic_miss` 与 `slow_task_90s` 至 `data/history/events_YYYY-MM-DD.jsonl` |
+| `evolution.js` | 夜间 L1/L2 分级复盘器、1 次带错因自动补考闭环与双周元复盘（`collectMetaDiagnostics`） |
+| `probe_runner.js` | Golden Probes 对比回归测试引擎：只读临时目录与只读 `.venv` 解释器组装、Tier-1 零 Token 路由检查、Tier-2 串行 90 秒真机回合测试 |
+| `skills.js` | `skills-store/` 官方技能列表、软链接安装与卸载工具 |
+| `weather.js` | Open-Meteo 天气拉取、逐小时剩余时段降水概率聚合与早间天气格式化 |
+| `session_cleanup.js` | 定期清理过期 CLI 会话缓存与临时图片 |
+| `alert.js` / `send_mail.py` | 告警事件落盘与标准输入免泄密 SMTP 邮件发送 |
 
-## 进阶：一台机器上统一管理
+## 记忆与夜间自进化流程
 
-默认每个机器人自己管自己（以 root 运行的也一样）。如果你用 systemd 托管、给每个机器人单独的系统账号和沙箱，还可以加一个以 root 运行的管理服务（`core/manager.js`）统一管理：
-
-- 管理服务每分钟检查各机器人的记忆和设置文件，有改动就存一版到只有 root 能读写的 `/var/lib/clawbot/memory-history`，并替每个机器人准备早间的"记忆变动"。用 systemd 以 root 运行 `node core/manager.js` 即可（工作目录设成项目目录）。
-- 每个机器人的服务里设 `CLAWBOT_MEMORY_MODE=managed`：它们自己不存版本，早间播报发完另发一条管理服务准备好的"记忆变动"（默认不编号、不能撤销；`profile.json` 里写 `"digest_style": "numbered"` 就编号，还能用「记忆改动」「撤销 N」，由管理服务处理）。
-- 在告警配置里写 `"owner_bot": "<机器人的目录名>"`：所有告警都经这个机器人的微信发给管理员（就是这个机器人的用户）；管理员在它那里还能用「<名字>改动」查看、撤销其他机器人的改动；监控还会检查程序代码有没有没提交的改动（持续 10 分钟以上才报，只列文件名，机器人自己能改的 `tasks.js`、`topics.json` 不算）。
-- 上线时 `node core/memory_history.js import-baseline <项目目录>` 以 git 里提交过的版本作为起点。
+1. **凌晨 `03:00` 睡眠记忆整理**：若前一日无新对话则直接跳过；否则按 `12000` 字切片（最多 8 段），由模型在零文件写权限下输出 JSON 改动清单，经 `memory_slim.js` 校验通过后原子更新四层记忆（可通过环境变量 `CLAWBOT_CONSOLIDATION_MODEL` 指定整理模型，如 `gemini-4-hydrogen-medium`）。
+2. **凌晨分级自进化与对比考试**：读取前一日 `data/history/events_YYYY-MM-DD.jsonl`。无异常事件时 `< 50 ms` 零 Token 跳过；有事件时生成 L1（`.agents/rules/*.md`、`topics.json`）或 L2（`data/proposals/*.md`）候选补丁，通过静态防火墙与 `probe_runner.js` 对比探针（首轮失败自动带错因补考 1 次）后原子落盘。
+3. **版本快照与早间简报**：每次记忆或规则变动自动进入 Git 历史库；早 `06:00`（或带 `memoryDigest: true` 的早间任务）推送简报，用户可在微信发送 `记忆改动`、`撤销记忆 N`、`提案`、`批准提案 N` 直接管理。

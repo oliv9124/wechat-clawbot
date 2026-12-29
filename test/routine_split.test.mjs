@@ -189,6 +189,8 @@ test('merger, delivery, and memory_loader preserve golden trunk outputs and medi
   assert.equal(isInstantMessage('额度'), true);
   assert.equal(isInstantMessage('设置凭证 B站 mock-bili-val'), true);
   assert.equal(isInstantMessage('记忆改动'), true);
+  assert.equal(isInstantMessage('提案'), true);
+  assert.equal(isInstantMessage('批准提案 1'), true);
   assert.equal(isInstantMessage('咋样了', { hasBackground: false, coolingSeconds: 0 }), false);
   assert.equal(isInstantMessage('咋样了', { hasBackground: true, coolingSeconds: 0 }), true);
   assert.equal(isInstantMessage('用 GPT 写首诗'), false);
@@ -875,8 +877,10 @@ process.exit(1);
   );
   const origPath = process.env.PATH;
   const origCodexHome = process.env.CLAWBOT_CODEX_HOME;
+  const origCodexExe = process.env.CLAWBOT_CODEX_EXE;
   process.env.PATH = sb.env().PATH;
   process.env.CLAWBOT_CODEX_HOME = path.join(sb.tmpDir, '.codex');
+  delete process.env.CLAWBOT_CODEX_EXE;
   try {
     let caught = null;
     try {
@@ -911,6 +915,8 @@ process.exit(1);
     process.env.PATH = origPath;
     if (origCodexHome === undefined) delete process.env.CLAWBOT_CODEX_HOME;
     else process.env.CLAWBOT_CODEX_HOME = origCodexHome;
+    if (origCodexExe === undefined) delete process.env.CLAWBOT_CODEX_EXE;
+    else process.env.CLAWBOT_CODEX_EXE = origCodexExe;
   }
 
   const sideConversation = { epoch: 2, generation: 5, id: 'agy-side-conv-1', brain: 'agy', running: false };

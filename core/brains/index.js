@@ -1,16 +1,27 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import { MEMORY_MAX_CHARS, TOPIC_MAX_CHARS } from '../memory_config.js';
 import { agyAdapter, agyActiveCount } from './agy.js';
 import { claudeAdapter, claudeActiveCount } from './claude.js';
 import {
   codexAdapter,
   codexActiveCount,
-  codexQuotaExhausted,
   codexRotationReason,
   codexSkillsIndex,
-  quotaPct,
 } from './codex.js';
 import { geminiAdapter, geminiActiveCount } from './gemini.js';
+import {
+  BrainQuotaCircuit,
+  DEFAULT_QUOTA_COOLDOWN_MS,
+  classifyQuotaError,
+  clearBrainQuotaHit,
+  consumeFailoverNoticeToken,
+  formatFailoverNotice,
+  getBrainQuotaState,
+  isBrainQuotaBlocked,
+  recordBrainQuotaHit,
+  selectCandidateBrains,
+} from './failover.js';
 import {
   NO_AGY_MESSAGE,
   NO_CLAUDE_MESSAGE,
@@ -21,13 +32,14 @@ import {
   allowedBrains,
   isBrainAllowed,
   parseBrainCommand,
-  bjWhen,
 } from '../routine/commands.js';
-import { conversationRotationReason, readStateAt, takeReplyTags, writeStateAt } from '../routine/delivery.js';
+import { conversationRotationReason, readStateAt, writeStateAt } from '../routine/delivery.js';
 import {
   FULL_REPLIES_ON_NEW_SESSION,
   getRecentChatContext,
+  hashBotRules,
   loadBotMemory,
+  loadBotRules,
 } from '../routine/memory_loader.js';
 
 export {
@@ -36,6 +48,13 @@ export {
   claudeAdapter,
   geminiAdapter,
   codexRotationReason,
+  BrainQuotaCircuit,
+  DEFAULT_QUOTA_COOLDOWN_MS,
+  getBrainQuotaState,
+  isBrainQuotaBlocked,
+  recordBrainQuotaHit,
+  clearBrainQuotaHit,
+  selectCandidateBrains,
   NO_AGY_MESSAGE,
   NO_CLAUDE_MESSAGE,
   NO_CODEX_MESSAGE,
@@ -204,7 +223,8 @@ export function saveTurnConversation(res, {
   const adapter = getBrainAdapter(res.brain);
   if (adapter?.stateless) return;
   if (!sameGeneration) {
-    if (res.conversationId && res.conversationId !== currentConvId) {
+    const baseForReset = res.previousConversationId !== undefined ? res.previousConversationId : currentConvId;
+    if (res.conversationId && res.conversationId !== baseForReset) {
       console.log('[会话已重置] 任务期间用户重置了会话，不再回写这次的会话 ID。');
     }
     return;
@@ -215,9 +235,10 @@ export function saveTurnConversation(res, {
     Object.assign(patch, { conversation_id: res.conversationId, conversation_started_at: Date.now() });
   }
   if (Number.isFinite(res.contextTokens)) patch.conversation_tokens = res.contextTokens;
+  const effectiveHash = res.effectiveMemoryHash !== undefined ? res.effectiveMemoryHash : memoryHash;
   if (res.brain === 'codex') {
-    Object.assign(patch, { memory_hash: memoryHash, last_used_at: Date.now() });
-  } else if (res.brain !== 'agy' && (res.conversationId || currentConvId || Number.isFinite(res.contextTokens))) {
+    Object.assign(patch, { memory_hash: effectiveHash, last_used_at: Date.now() });
+  } else if (res.brain !== 'agy' && (res.conversationId || baseConv || Number.isFinite(res.contextTokens))) {
     patch.last_used_at = Date.now();
   }
   if (!Object.keys(patch).length) return;
@@ -233,23 +254,38 @@ export function buildTurnPrompts({
   currentConvId,
   codexState = {},
   messageText,
+  voiceFiles = [],
   userNickname = '主人',
   personaDesc = '【小助理】',
   forbiddenPrompt = '',
   botRoot = process.cwd(),
 }) {
+  const normalizedBrain = String(brainId || 'agy').trim().toLowerCase();
+  const injectRules = normalizedBrain !== 'agy';
   const memorySection = loadBotMemory(messageText, botRoot);
+  const botRules = injectRules ? loadBotRules(botRoot) : '';
+  const rulesSection = botRules ? `\n\n${botRules}\n` : '';
+  const rulesHash = injectRules ? hashBotRules(botRoot) : '';
   const freshRecent = getRecentChatContext(5, { fullReplies: FULL_REPLIES_ON_NEW_SESSION, botRoot });
   const recentChatSection = currentConvId ? getRecentChatContext(5, { botRoot }) : freshRecent;
   const promptHead = `[系统备注：当前微信对话用户为【${userNickname}】，助手身份为${personaDesc}。在所有回复中直接称呼用户为“${userNickname}”。${forbiddenPrompt}严禁修改全局AGENTS.md。若用户要求记住什么，按规则第 8 节记：每次聊天都用得上的写进 MEMORY.md（不超过 ${MEMORY_MAX_CHARS} 字），某个领域的结论写进 data/memory/topics/ 对应专题（每本不超过 ${TOPIC_MAX_CHARS} 字），资料原文放 data/memory/library/；同一件事改原来那一条，不要另加一条。]${memorySection}`;
-  const promptTail = `\n[微信用户 ${userNickname}]: ${messageText}`;
-  const codexSkills = brainId === 'codex' ? codexSkillsIndex(botRoot) : '';
-  const memoryHash = crypto.createHash('sha1').update(memorySection).digest('hex').slice(0, 16);
-  const codexResume = brainId === 'codex' && Boolean(currentConvId);
+  const validVoiceFiles = Array.isArray(voiceFiles)
+    ? voiceFiles.filter((v) => v && typeof v.path === 'string' && v.path.trim())
+    : [];
+  const voiceAttachmentNote = validVoiceFiles.length > 0
+    ? `\n${validVoiceFiles.map((v) => `[本轮用户微信语音原文件: ${v.path.trim()}（仅在用户要求声音克隆、保存音色或处理该音频时使用，普通对话无需读取此文件）]`).join('\n')}`
+    : '';
+  const promptTail = `\n[微信用户 ${userNickname}]: ${messageText}${voiceAttachmentNote}`;
+  const codexSkills = normalizedBrain === 'codex' ? codexSkillsIndex(botRoot) : '';
+  const hashInput = injectRules ? `${memorySection}\0${rulesHash}` : memorySection;
+  const memoryHash = crypto.createHash('sha1').update(hashInput).digest('hex').slice(0, 16);
+  const codexResume = normalizedBrain === 'codex' && Boolean(currentConvId);
   const memoryChanged = codexResume && codexState.memory_hash !== memoryHash;
-  const codexResumeHead = `[系统备注：接着上面的对话。微信用户仍是【${userNickname}】，你的身份仍是${personaDesc}，直接称呼用户为“${userNickname}”。${forbiddenPrompt}要记东西照规则第 8 节记。]${memoryChanged ? `\n[记忆有更新，以下面这份为准]${memorySection}` : ''}`;
-  const fullMessage = codexResume ? `${codexResumeHead}${recentChatSection}${promptTail}` : `${promptHead}${codexSkills}${recentChatSection}${promptTail}`;
-  const freshMessage = `${promptHead}${codexSkills}${freshRecent}${promptTail}`;
+  const codexResumeHead = `[系统备注：接着上面的对话。微信用户仍是【${userNickname}】，你的身份仍是${personaDesc}，直接称呼用户为“${userNickname}”。${forbiddenPrompt}要记东西照规则第 8 节记。]${memoryChanged ? `\n[记忆有更新，以下面这份为准]${memorySection}${rulesSection}` : ''}`;
+  const fullMessage = codexResume
+    ? `${codexResumeHead}${recentChatSection}${promptTail}`
+    : `${promptHead}${rulesSection}${codexSkills}${recentChatSection}${promptTail}`;
+  const freshMessage = `${promptHead}${rulesSection}${codexSkills}${freshRecent}${promptTail}`;
   if (codexResume) console.log(`[GPT 接着聊] 记忆${memoryChanged ? '有更新，这次带上' : '没变，不重复发'}（这条提示词 ${[...fullMessage].length} 字）`);
   return {
     promptHead,
@@ -261,7 +297,118 @@ export function buildTurnPrompts({
   };
 }
 
-export function executeBrainTurn({
+const PROMPT_HEAD_MARKER = '同一件事改原来那一条，不要另加一条。]';
+
+function extractMessageFromTail(promptTail, fullMessage) {
+  const tail = String(promptTail || '');
+  const m = tail.match(/\[微信用户 [^\]]+\]:\s*([\s\S]*)$/);
+  if (m) return m[1];
+  return tail.trim() || String(fullMessage || '');
+}
+
+function extractPersonaFromPromptHead(promptHead) {
+  const head = String(promptHead || '');
+  const m = head.match(/当前微信对话用户为【([^】]+)】.*助手身份为([^。]+)。/);
+  const forbiddenMatch = head.match(/(严禁称呼用户为“[^”]+”。)/);
+  return {
+    userNickname: m?.[1] || '主人',
+    personaDesc: m?.[2] || '【小助理】',
+    forbiddenPrompt: forbiddenMatch?.[1] || '',
+  };
+}
+
+function prepareCrossBrainTurn({
+  sourceBrainId,
+  targetBrainId,
+  useMainConversation,
+  promptHead,
+  promptTail,
+  freshRecent,
+  fullMessage,
+  botRoot,
+}) {
+  const targetAdapter = getBrainAdapter(targetBrainId) || agyAdapter;
+  let targetConvId = null;
+  let targetCodexState = {};
+
+  if (useMainConversation && !targetAdapter.stateless) {
+    if (targetBrainId === 'codex') {
+      targetCodexState = readStateAt('codex', botRoot);
+      targetConvId = targetCodexState.conversation_id || null;
+      const rotate = codexRotationReason(targetCodexState, targetConvId);
+      if (rotate) {
+        console.log(`[会话轮换] ${rotate}，容灾切换开新的 GPT 会话。`);
+        targetConvId = null;
+      }
+    } else {
+      const stateName = targetAdapter.stateName || 'routine';
+      const convState = readStateAt(stateName, botRoot);
+      targetConvId = convState.conversation_id || null;
+      const rotate = conversationRotationReason(convState, targetConvId);
+      if (rotate) {
+        console.log(`[会话轮换] ${rotate}，容灾切换开新会话。`);
+        targetConvId = null;
+      }
+    }
+  }
+
+  const headStr = typeof promptHead === 'string' ? promptHead : '';
+  const tailStr = typeof promptTail === 'string' ? promptTail : '';
+  const messageText = extractMessageFromTail(tailStr, fullMessage);
+
+  let memorySection = '';
+  let effectivePromptHead = headStr;
+  const markerIdx = headStr.indexOf(PROMPT_HEAD_MARKER);
+  if (markerIdx >= 0) {
+    memorySection = headStr.slice(markerIdx + PROMPT_HEAD_MARKER.length);
+  } else {
+    memorySection = loadBotMemory(messageText, botRoot);
+    if (memorySection && !headStr.includes(memorySection)) {
+      effectivePromptHead = `${headStr}${memorySection}`;
+    }
+  }
+
+  const injectRules = targetBrainId !== 'agy';
+  const botRules = injectRules ? loadBotRules(botRoot) : '';
+  const rulesSection = botRules ? `\n\n${botRules}\n` : '';
+  const rulesHash = injectRules ? hashBotRules(botRoot) : '';
+  const hashInput = injectRules ? `${memorySection}\0${rulesHash}` : memorySection;
+  const effectiveMemoryHash = crypto.createHash('sha1').update(hashInput).digest('hex').slice(0, 16);
+
+  const codexResume = targetBrainId === 'codex' && Boolean(targetConvId);
+  const codexSkills = targetBrainId === 'codex' ? codexSkillsIndex(botRoot) : '';
+  const effectiveFreshRecent = freshRecent !== undefined
+    ? freshRecent
+    : getRecentChatContext(5, { fullReplies: FULL_REPLIES_ON_NEW_SESSION, botRoot });
+  const recentChatSection = targetConvId
+    ? getRecentChatContext(5, { botRoot })
+    : effectiveFreshRecent;
+
+  const fromLabel = getBrainAdapter(sourceBrainId)?.label || sourceBrainId;
+  const failoverSysNote = `\n[系统备注：主人这条本来要交给 ${fromLabel}，但 ${fromLabel} 的额度当前在冷却中，这条由你直接回答；不要去找别的模型或 ${fromLabel} 代答，也不用提额度的事（系统会按需在回复末尾说明）。]`;
+
+  let promptText;
+  if (codexResume) {
+    const { userNickname, personaDesc, forbiddenPrompt } = extractPersonaFromPromptHead(headStr);
+    const memoryChanged = targetCodexState.memory_hash !== effectiveMemoryHash;
+    const codexResumeHead = `[系统备注：接着上面的对话。微信用户仍是【${userNickname}】，你的身份仍是${personaDesc}，直接称呼用户为“${userNickname}”。${forbiddenPrompt}要记东西照规则第 8 节记。]${memoryChanged ? `\n[记忆有更新，以下面这份为准]${memorySection}${rulesSection}` : ''}`;
+    promptText = `${codexResumeHead}${recentChatSection}${failoverSysNote}${tailStr}`;
+  } else {
+    promptText = `${effectivePromptHead}${rulesSection}${codexSkills}${recentChatSection}${failoverSysNote}${tailStr}`;
+  }
+
+  const freshPrompt = `${effectivePromptHead}${rulesSection}${codexSkills}${effectiveFreshRecent}${failoverSysNote}${tailStr}`;
+
+  return {
+    adapter: targetAdapter,
+    conversationId: targetConvId,
+    promptText,
+    freshPrompt,
+    effectiveMemoryHash,
+  };
+}
+
+export async function executeBrainTurn({
   brainId,
   fullMessage,
   currentConvId,
@@ -273,83 +420,204 @@ export function executeBrainTurn({
   freshRecent,
   botRoot = process.cwd(),
   rawConfig = {},
+  env = process.env,
+  now: injectedNow = null,
 }) {
-  const fallbackId = defaultBrainId(rawConfig);
-  const fallbackAdapter = fallbackId !== 'codex' && isBrainAllowed(fallbackId, rawConfig)
-    ? getBrainAdapter(fallbackId)
-    : null;
+  const nowFn = () => (Number.isFinite(injectedNow) ? Number(injectedNow) : Date.now());
+  const defBrain = defaultBrainId(rawConfig);
+  const preferredBrain = String(brainId || defBrain || 'agy').trim().toLowerCase();
+  const allowed = allowedBrains(rawConfig);
+  const candidatePool = allowed.includes(preferredBrain) ? allowed : [preferredBrain, ...allowed];
 
-  const rejectCodexQuota = (win, sourceErr = null) => {
-    const q = readStateAt('codex_quota', botRoot);
-    const w = win || [q.secondary, q.primary].find((x) => x && quotaPct(x) >= 100 && Number(x.resets_at) * 1000 > Date.now()) || null;
-    const resetsAt = w && Number(w.resets_at) > 0
-      ? Number(w.resets_at) * 1000
-      : (sourceErr?.quota?.resetsAt ?? null);
-    const err = sourceErr || new Error('Codex processing failed: GPT 额度用完了');
-    err.agentFailure = 'quota';
-    err.brain = 'codex';
-    err.quota = { resetsAt };
-    if (!err.tags && replyTagsFile) {
-      err.tags = takeReplyTags(replyTagsFile);
-    }
-    return Promise.reject(err);
-  };
-
-  const codexQuotaFallback = async (win, sourceErr = null) => {
-    if (!fallbackAdapter) {
-      return rejectCodexQuota(win, sourceErr);
-    }
-    const q = readStateAt('codex_quota', botRoot);
-    const w = win || [q.secondary, q.primary].find((x) => x && quotaPct(x) >= 100 && Number(x.resets_at) * 1000 > Date.now()) || null;
-    const when = w ? bjWhen(w.resets_at) : '';
-    const switched = readStateAt('brain', botRoot).mode === 'codex';
-    if (switched) writeStateAt('brain', { mode: fallbackAdapter.id, changed_at: Date.now(), quota_off_at: Date.now() }, botRoot);
-    console.log(`[GPT 额度用完] 这条改用 ${fallbackAdapter.label}${switched ? '，GPT 模式也切回去了' : ''}`);
-    const agyState = useMainConversation && !fallbackAdapter.stateless ? readStateAt(fallbackAdapter.stateName, botRoot) : {};
-    let agyConv = useMainConversation && !fallbackAdapter.stateless ? agyState.conversation_id || null : null;
-    if (agyConv && conversationRotationReason(agyState, agyConv)) agyConv = null;
-    const note = '\n[系统备注：主人这条本来要交给 GPT，但 GPT 的额度用完了，这条由你直接回答；不要去找别的模型或 GPT 代答，也不用提额度的事（系统会在回复末尾说明）。]';
-    const res = await fallbackAdapter.runTurn({
-      promptText: `${promptHead}${agyConv ? getRecentChatContext(5, { botRoot }) : freshRecent}${note}${promptTail}`,
-      conversationId: agyConv,
-      freshPrompt: `${promptHead}${freshRecent}${note}${promptTail}`,
-      tagsFile: replyTagsFile,
-      botRoot,
-      rawConfig,
-    });
-    return {
-      ...res,
-      previousConversationId: agyConv,
-      notice: `（GPT 额度用完了${when ? `，${when} 恢复` : ''}。这条先用默认大脑回答${switched ? '，也已经切回默认大脑' : ''}；${when ? '恢复以后' : '过一阵'}说「切到 GPT」再用。）`,
-    };
-  };
-
-  if (brainId !== 'codex') {
-    const adapter = getBrainAdapter(brainId) || agyAdapter;
-    return adapter.runTurn({
-      promptText: fullMessage,
-      conversationId: currentConvId,
-      freshPrompt: freshMessage,
-      tagsFile: replyTagsFile,
-      botRoot,
-      rawConfig,
-    });
-  }
-
-  const exhausted = codexQuotaExhausted(botRoot);
-  if (exhausted) {
-    return codexQuotaFallback(exhausted);
-  }
-
-  return codexAdapter.runTurn({
-    promptText: fullMessage,
-    conversationId: currentConvId,
-    freshPrompt: freshMessage,
-    tagsFile: replyTagsFile,
+  const selection = selectCandidateBrains({
+    preferredBrain,
+    defaultBrain: defBrain,
+    allowedBrains: candidatePool,
     botRoot,
-  })
-    .catch((err) => (err.agentFailure === 'quota' ? codexQuotaFallback(null, err) : Promise.reject(err)))
-    .finally(() => {
-      try { writeStateAt('brain', { last_used_at: Date.now() }, botRoot); } catch {}
+    now: nowFn(),
+  });
+
+  if (selection.allBlocked) {
+    const blockedNow = nowFn();
+    const exhaustedList = candidatePool.map((id) => {
+      const st = getBrainQuotaState(id, botRoot, blockedNow);
+      return {
+        brain: st.brainId,
+        resetsAt: st.resetsAt && st.resetsAt > blockedNow ? st.resetsAt : st.untilMs,
+        hasExactReset: st.hasExactReset,
+      };
     });
+    const reqState = getBrainQuotaState(preferredBrain, botRoot, blockedNow);
+    const reqReset = reqState.resetsAt && reqState.resetsAt > blockedNow
+      ? reqState.resetsAt
+      : (reqState.untilMs || selection.earliestResetAt || null);
+    const err = new Error('All allowed brains are currently in quota cooldown');
+    err.agentFailure = 'quota';
+    err.brain = preferredBrain;
+    err.allBrainsExhausted = true;
+    err.earliestResetsAt = selection.earliestResetAt;
+    err.exhaustedBrains = exhaustedList;
+    err.quota = { resetsAt: reqReset };
+    if (preferredBrain === 'agy') {
+      err.agyQuota = { resetsAt: reqReset };
+    }
+    throw err;
+  }
+
+  const preSkipped = selection.preSkipped;
+  let lastQuotaErr = null;
+
+  for (let i = 0; i < selection.length; i++) {
+    const candidateId = selection[i];
+    const adapter = getBrainAdapter(candidateId) || agyAdapter;
+    const isCrossBrain = candidateId !== preferredBrain;
+
+    if (i > 0 && replyTagsFile) {
+      try { fs.unlinkSync(replyTagsFile); } catch {}
+    }
+
+    let previousConvId = currentConvId;
+    let effectiveMemoryHash;
+    let turnArgs;
+
+    if (!isCrossBrain) {
+      turnArgs = {
+        promptText: fullMessage,
+        conversationId: currentConvId,
+        freshPrompt: freshMessage,
+        tagsFile: replyTagsFile,
+        botRoot,
+        env,
+        rawConfig,
+      };
+    } else {
+      const prepared = prepareCrossBrainTurn({
+        sourceBrainId: preferredBrain,
+        targetBrainId: candidateId,
+        useMainConversation,
+        promptHead,
+        promptTail,
+        freshRecent,
+        fullMessage,
+        botRoot,
+      });
+      previousConvId = prepared.conversationId;
+      effectiveMemoryHash = prepared.effectiveMemoryHash;
+      turnArgs = {
+        promptText: prepared.promptText,
+        conversationId: prepared.conversationId,
+        freshPrompt: prepared.freshPrompt,
+        tagsFile: replyTagsFile,
+        botRoot,
+        env,
+        rawConfig,
+      };
+    }
+
+    try {
+      const res = await adapter.runTurn(turnArgs);
+      const doneNow = nowFn();
+      clearBrainQuotaHit(candidateId, botRoot, doneNow);
+      if (candidateId === 'codex') {
+        try { writeStateAt('brain', { last_used_at: doneNow }, botRoot); } catch {}
+      }
+
+      if (!isCrossBrain) {
+        return res;
+      }
+
+      const noticeToken = consumeFailoverNoticeToken(preferredBrain, botRoot, doneNow);
+      const fromState = noticeToken.state;
+      const resetsAt = fromState.resetsAt && fromState.resetsAt > doneNow
+        ? fromState.resetsAt
+        : (fromState.untilMs || null);
+
+      const failoverNotice = noticeToken.shouldNotify
+        ? formatFailoverNotice({
+            fromBrain: preferredBrain,
+            toBrain: candidateId,
+            resetsAt: fromState.resetsAt,
+            untilMs: fromState.untilMs,
+            now: doneNow,
+          })
+        : null;
+
+      const adapterNotice = typeof res.notice === 'string' && res.notice.trim() ? res.notice.trim() : null;
+      const finalNotice = failoverNotice && adapterNotice
+        ? `${adapterNotice}\n${failoverNotice}`
+        : (failoverNotice || adapterNotice || null);
+
+      console.log(
+        `[大脑容灾切换] ${preferredBrain} -> ${candidateId}（${preSkipped && i === 0 ? '冷却期预跳过' : '当轮撞墙兜底'}${noticeToken.shouldNotify ? '，附首次提示' : '，静默路由'}）`
+      );
+
+      return {
+        ...res,
+        previousConversationId: previousConvId,
+        ...(effectiveMemoryHash !== undefined ? { effectiveMemoryHash } : {}),
+        notice: finalNotice,
+        failover: {
+          from: preferredBrain,
+          to: candidateId,
+          reason: 'quota',
+          resets_at: resetsAt,
+          pre_skipped: Boolean(preSkipped),
+        },
+      };
+    } catch (err) {
+      const failNow = nowFn();
+      if (candidateId === 'codex') {
+        try { writeStateAt('brain', { last_used_at: failNow }, botRoot); } catch {}
+      }
+
+      const quotaInfo = classifyQuotaError(err, candidateId, failNow);
+      if (!quotaInfo) {
+        throw err;
+      }
+
+      const recorded = recordBrainQuotaHit(
+        candidateId,
+        {
+          hitAt: failNow,
+          resetsAt: quotaInfo.resetsAt,
+          message: quotaInfo.message,
+        },
+        botRoot,
+        failNow
+      );
+
+      if (err.agentFailure !== 'quota' && err.agentFailure !== 'agy_quota') {
+        err.agentFailure = candidateId === 'agy' ? 'agy_quota' : 'quota';
+      }
+      if (!err.brain) err.brain = candidateId;
+      const effectiveReset = recorded?.resetsAt && recorded.resetsAt > failNow
+        ? recorded.resetsAt
+        : (recorded?.untilMs || null);
+      if (err.agentFailure === 'agy_quota') {
+        err.agyQuota = { ...(err.agyQuota || {}), resetsAt: effectiveReset };
+      } else {
+        err.quota = { ...(err.quota || {}), resetsAt: effectiveReset };
+      }
+
+      lastQuotaErr = err;
+    }
+  }
+
+  const finalNow = nowFn();
+  if (candidatePool.length > 1 && lastQuotaErr) {
+    const exhaustedList = candidatePool.map((id) => {
+      const st = getBrainQuotaState(id, botRoot, finalNow);
+      return {
+        brain: st.brainId,
+        resetsAt: st.resetsAt && st.resetsAt > finalNow ? st.resetsAt : st.untilMs,
+        hasExactReset: st.hasExactReset,
+      };
+    });
+    const finiteExpiries = exhaustedList.map((x) => x.resetsAt).filter((t) => Number.isFinite(t) && t > 0);
+    lastQuotaErr.allBrainsExhausted = true;
+    lastQuotaErr.exhaustedBrains = exhaustedList;
+    lastQuotaErr.earliestResetsAt = finiteExpiries.length > 0 ? Math.min(...finiteExpiries) : null;
+  }
+
+  throw lastQuotaErr || new Error('All allowed brains failed due to quota exhaustion');
 }

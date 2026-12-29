@@ -297,6 +297,7 @@ async function startPolling() {
           const imagePaths = [];
           const filePaths = [];
           const voiceTexts = [];
+          const voiceFiles = [];
 
           for (const item of items) {
             // 1: 纯文本
@@ -312,13 +313,18 @@ async function startPolling() {
             }
             // 3: 语音 (带腾讯官方微信高精度 ASR 识别文本)
             else if (item.type === 3 && item.voice_item) {
-              if (item.voice_item.text) {
-                voiceTexts.push(item.voice_item.text.trim());
+              const asrText = item.voice_item.text ? item.voice_item.text.trim() : '';
+              if (asrText) {
+                voiceTexts.push(asrText);
                 console.log(`[微信语音识别 ASR]: ${describeText(item.voice_item.text)}`);
               }
               const voicePath = await downloadAndDecryptMedia(item.voice_item, '.silk');
-              if (voicePath && !item.voice_item.text) {
-                filePaths.push({ path: voicePath, name: path.basename(voicePath) });
+              if (voicePath) {
+                if (asrText) {
+                  voiceFiles.push({ path: voicePath, text: asrText });
+                } else {
+                  filePaths.push({ path: voicePath, name: path.basename(voicePath) });
+                }
               }
             }
             // 4: 文件 / 文档 (代码、PDF、Word、Excel、Zip、Txt 等)
@@ -383,6 +389,7 @@ async function startPolling() {
             from_user_id: fromUser,
             message_text: text,
             context_token: msg.context_token,
+            ...(voiceFiles.length > 0 ? { voice_files: voiceFiles } : {}),
           });
           seenIds.add(messageId);
         } finally {

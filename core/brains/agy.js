@@ -76,7 +76,7 @@ export function runAgent(promptText, conversationId = null, freshPrompt = null, 
           }
           const quotaHit = parseAgyQuotaError(`${stderr}\n${stdout}`);
           if (quotaHit) {
-            recordAgentResult('routine', outcome);
+            recordAgentResult('routine', outcome, botRoot);
             try { writeStateAt('agy_quota', { hit_at: Date.now(), resets_at: quotaHit.resetsAt }, botRoot); } catch {}
             console.error(`[agy] 额度用完了${quotaHit.resetsAt ? `，大约 ${bjWhen(quotaHit.resetsAt / 1000)} 恢复` : ''}`);
             const err = new Error('Agent processing failed: Antigravity 额度用完了');
@@ -92,7 +92,7 @@ export function runAgent(promptText, conversationId = null, freshPrompt = null, 
               .then((res) => resolve({ ...res, resumeFailed: true, tags: [...new Set([...tags, ...(res.tags || [])])] }))
               .catch(reject);
           }
-          recordAgentResult('routine', outcome);
+          recordAgentResult('routine', outcome, botRoot);
           const detail = outcome.kind === 'auth'
             ? outcome.reason
             : String(stderr || '').trim().slice(-300) || `exit ${error?.code ?? error?.signal ?? 'status ERROR'}`;
@@ -104,7 +104,7 @@ export function runAgent(promptText, conversationId = null, freshPrompt = null, 
           return reject(err);
         }
 
-        recordAgentResult('routine', outcome);
+        recordAgentResult('routine', outcome, botRoot);
         if (outcome.warning) console.warn(`[agy 提示] 有回复，但带着提示（照常使用回复）：${outcome.warning}`);
         const usage = outcome.json.usage;
         if (usage) console.log(`[agy 用量]: 输入 ${usage.input_tokens ?? '?'} tokens，输出 ${usage.output_tokens ?? '?'} tokens`);

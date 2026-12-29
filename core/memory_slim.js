@@ -457,10 +457,25 @@ export function applyChangeList(dir, list, { day, numbered }) {
   if (list.timeline.length) {
     const rel = `${TIMELINE_DIR}/${day.slice(0, 7)}.md`;
     const md = day.slice(5);
+    const formatted = list.timeline.map((l) => (ITEM_START.test(l) ? l : `- ${l}`));
     let text = (readOrNull(path.join(dir, rel)) ?? `# ${day.slice(0, 7)} 大事记\n`).replace(/\s+$/, '');
-    const heads = text.match(/^## .*$/gm) || [];
-    if (heads[heads.length - 1]?.trim() !== `## ${md}`) text += `\n\n## ${md}`;
-    text += `\n${list.timeline.map((l) => (ITEM_START.test(l) ? l : `- ${l}`)).join('\n')}\n`;
+    const lines = text.split('\n');
+    const headingIdx = lines.findIndex((l) => l.trim() === `## ${md}`);
+    if (headingIdx >= 0) {
+      let secEnd = lines.length;
+      for (let i = headingIdx + 1; i < lines.length; i++) {
+        if (/^##\s+/.test(lines[i])) {
+          secEnd = i;
+          break;
+        }
+      }
+      let insertAt = secEnd;
+      while (insertAt > headingIdx + 1 && !lines[insertAt - 1].trim()) insertAt -= 1;
+      lines.splice(insertAt, 0, ...formatted);
+      text = `${lines.join('\n').replace(/\s+$/, '')}\n`;
+    } else {
+      text += `\n\n## ${md}\n${formatted.join('\n')}\n`;
+    }
     writeFileSafe(dir, rel, text);
     counts.timeline += list.timeline.length;
   }
@@ -670,12 +685,16 @@ export function verifySlim(oldText, newText, destTexts) {
 }
 
 /** 用 agy 出搬家清单：在一个空目录里跑，只要它的文字回复 */
-export function agyPlanAgent(botRoot, { timeoutMs = Number(process.env.CLAWBOT_SLIM_TIMEOUT_MS) || 1_200_000 } = {}) {
+export function agyPlanAgent(botRoot, {
+  timeoutMs = Number(process.env.CLAWBOT_SLIM_TIMEOUT_MS) || 1_200_000,
+  model = process.env.CLAWBOT_SLIM_MODEL || process.env.CLAWBOT_CONSOLIDATION_MODEL || '',
+} = {}) {
   return (prompt) => new Promise((resolve, reject) => {
     const cwd = path.join(botRoot, 'data', 'state', 'slim-agent');
     fs.rmSync(cwd, { recursive: true, force: true });
     fs.mkdirSync(cwd, { recursive: true });
-    const child = execFile('agy', ['--dangerously-skip-permissions', ...AGY_STREAM_ARGS],
+    const args = ['--dangerously-skip-permissions', ...(model ? ['--model', model] : []), ...AGY_STREAM_ARGS];
+    const child = execFile('agy', args,
       { cwd, timeout: timeoutMs, env: process.env, maxBuffer: 20 * 1024 * 1024 },
       (err, stdout, stderr) => {
         fs.rmSync(cwd, { recursive: true, force: true });

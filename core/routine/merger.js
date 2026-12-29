@@ -4,8 +4,9 @@ import { sendWechatTyping, loadConfig, loadRuntimeState, saveRuntimeState } from
 import { claimInbox, finishInbox, failInbox, messageIdFromFileName, hasMediaDownloading } from '../inbox.js';
 import { raiseAlert } from '../alert.js';
 import { parseCredentialCommand } from '../skills.js';
-import { parseMemoryCommand } from '../memory_history.js';
+import { findBotByName, parseMemoryCommand } from '../memory_history.js';
 import { parseBrainCommand, isMenuPick } from './commands.js';
+import { parseProposalCommand } from './proposals.js';
 
 const MERGE_MAX_WAIT_MS = 20_000;
 const MERGE_MAX_MESSAGES = 10;
@@ -17,6 +18,30 @@ export const UPGRADE_COMMAND = /^\s*(\/upgrade|\/update|更新系统|系统更�
 export const STATUS_QUESTION = /^(咋样了?|怎么样了?|好了吗|好了没有?|好了么|好没好|进度(呢|如何|怎么样)?|还没好吗?|还要多久|要多久|多久|完成了吗|完成了没|弄好了吗|弄好了没|搞定了吗|搞定了没|搞定没|还在弄吗|到哪了|到哪一步了|在吗|在不在|还在线吗|在线吗|人呢|还在吗|有在吗|你还在吗|人还在吗)[\s啊呀呢吧嘛哈～~。.!！?？…]*$/;
 export const IMAGE_ONLY_PREFIX = '请查看并详细分析用户在微信发送的这张图片: ';
 
+function isKnownBotHint(rawHint, botRoot = process.cwd()) {
+  const want = String(rawHint || '').trim().toLowerCase();
+  if (!want) return false;
+  const self = path.basename(botRoot).toLowerCase();
+  if (want === self) return true;
+  try {
+    const cfg = loadConfig(path.join(botRoot, 'config.json'));
+    if (cfg?.bot_name && String(cfg.bot_name).trim().toLowerCase() === want) return true;
+  } catch {}
+  try {
+    const mbPath = path.join(botRoot, 'data', 'state', 'manager_bots.json');
+    if (fs.existsSync(mbPath)) {
+      const list = JSON.parse(fs.readFileSync(mbPath, 'utf-8'));
+      if (Array.isArray(list) && list.some((b) => String(b?.bot || '').toLowerCase() === want || String(b?.name || '').toLowerCase() === want)) {
+        return true;
+      }
+    }
+  } catch {}
+  try {
+    if (findBotByName(rawHint, { botsDir: path.dirname(botRoot) })) return true;
+  } catch {}
+  return false;
+}
+
 export function isInstantMessage(text, { hasBackground = false, coolingSeconds = 0, botRoot = process.cwd() } = {}) {
   const t = String(text || '').trim();
   if (RESET_COMMAND.test(t) || UPGRADE_COMMAND.test(t)) return true;
@@ -25,7 +50,11 @@ export function isInstantMessage(text, { hasBackground = false, coolingSeconds =
   if (cmd && cmd.kind !== 'once') return true;
   if (isMenuPick(t, botRoot)) return true;
   try {
-    if (parseCredentialCommand(t) || parseMemoryCommand(t)) return true;
+    if (parseCredentialCommand(t)) return true;
+    const memCmd = parseMemoryCommand(t);
+    if (memCmd && (!memCmd.name || isKnownBotHint(memCmd.name, botRoot))) return true;
+    const propCmd = parseProposalCommand(t);
+    if (propCmd && (!propCmd.botHint || isKnownBotHint(propCmd.botHint, botRoot))) return true;
   } catch {}
   return false;
 }
@@ -113,13 +142,20 @@ export function mergeTasks(tasks, nickname = '主人') {
     const t = p.trim();
     return `${i + 1}. ${t.startsWith(IMAGE_ONLY_PREFIX) ? `[已接收用户发送的图片文件: ${t.slice(IMAGE_ONLY_PREFIX.length)}]` : t}`;
   });
-  return {
+  const voiceFiles = tasks.flatMap((t) => (Array.isArray(t?.voice_files) ? t.voice_files : []));
+  const merged = {
     ...last,
     context_token: [...tasks].reverse().map((t) => t.context_token).find(Boolean) || last.context_token,
     message_text: `[${nickname}连着发了 ${tasks.length} 条消息，按顺序如下。请把它们当成一件事一起看，只回复一次]\n${lines.join('\n')}`,
     parts,
     merged_ids: tasks.map((t) => t.message_id),
   };
+  if (voiceFiles.length > 0) {
+    merged.voice_files = voiceFiles;
+  } else {
+    delete merged.voice_files;
+  }
+  return merged;
 }
 
 const typingShownFor = new Set();

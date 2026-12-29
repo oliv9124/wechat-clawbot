@@ -1,4 +1,6 @@
-import { loadRuntimeState, saveRuntimeState } from './wechat_reply.js';
+import fs from 'node:fs';
+import path from 'node:path';
+import { loadRuntimeState, saveRuntimeState, writeJsonAtomic } from './wechat_reply.js';
 
 /**
  * 智能体（agy）调用结果：判断每次调用成功还是失败、失败属于哪一类，并记下来，供 clawbot-monitor 告警。
@@ -33,21 +35,41 @@ export function agentOutcome(error, stdout, stderr) {
 }
 
 // proc：'routine' 或 'scheduler'，各写各的文件，两个进程不会互相覆盖
-export function recordAgentResult(proc, outcome) {
+export function recordAgentResult(proc, outcome, botRoot = process.cwd()) {
   try {
     const name = `agent_${proc}`;
     const now = Date.now();
-    if (outcome.ok) {
-      saveRuntimeState(name, { last_ok_at: now, fail_streak: 0 });
+    const useCwd = path.resolve(botRoot) === path.resolve(process.cwd());
+    if (useCwd) {
+      if (outcome.ok) {
+        saveRuntimeState(name, { last_ok_at: now, fail_streak: 0 });
+        return;
+      }
+      saveRuntimeState(name, {
+        last_fail_at: now,
+        fail_streak: (loadRuntimeState(name).fail_streak || 0) + 1,
+        last_error_kind: outcome.kind,
+        last_error: outcome.reason,
+        ...(outcome.kind === 'auth' ? { auth_failed_at: now } : {}),
+      });
       return;
     }
-    saveRuntimeState(name, {
-      last_fail_at: now,
-      fail_streak: (loadRuntimeState(name).fail_streak || 0) + 1,
-      last_error_kind: outcome.kind,
-      last_error: outcome.reason,
-      ...(outcome.kind === 'auth' ? { auth_failed_at: now } : {}),
-    });
+    const targetPath = path.join(botRoot, 'data', 'state', `${name}.json`);
+    let prev = {};
+    try {
+      prev = JSON.parse(fs.readFileSync(targetPath, 'utf-8')) || {};
+    } catch {}
+    const next = outcome.ok
+      ? { ...prev, last_ok_at: now, fail_streak: 0 }
+      : {
+          ...prev,
+          last_fail_at: now,
+          fail_streak: (Number(prev.fail_streak) || 0) + 1,
+          last_error_kind: outcome.kind,
+          last_error: outcome.reason,
+          ...(outcome.kind === 'auth' ? { auth_failed_at: now } : {}),
+        };
+    writeJsonAtomic(targetPath, next);
   } catch (e) {
     console.error('[记录智能体调用结果失败]:', e.message);
   }

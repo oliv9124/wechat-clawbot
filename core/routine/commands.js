@@ -58,11 +58,21 @@ import {
   getCodexHome,
   codexQuotaExhausted,
   codexQuotaReport,
-  codexQuotaNote,
   codexActiveCount,
 } from '../brains/codex.js';
 import { readClaudeQuota } from '../brains/claude.js';
 import { readGeminiQuota } from '../brains/gemini.js';
+import {
+  FAILOVER_BRAIN_NAMES,
+  formatBrainHealthNote,
+  getBrainQuotaState,
+  selectCandidateBrains,
+} from '../brains/failover.js';
+import {
+  handleProposalCommand,
+  isAdminBot as isProposalAdminBot,
+  parseProposalCommand,
+} from './proposals.js';
 
 export { bjWhen };
 export const BRAIN_LABELS = Object.freeze({
@@ -99,8 +109,11 @@ export function defaultBrainId(rawConfig = {}) {
 }
 
 export function allowedBrains(rawConfig = {}) {
-  if (Array.isArray(rawConfig?.allowed_brains)) {
-    const normalized = [...new Set(rawConfig.allowed_brains.map((x) => String(x || '').trim().toLowerCase()).filter(Boolean))];
+  const rawAllowed = Array.isArray(rawConfig?.allowed_brains)
+    ? rawConfig.allowed_brains
+    : (typeof rawConfig?.allowed_brains === 'string' ? rawConfig.allowed_brains.split(',') : null);
+  if (rawAllowed) {
+    const normalized = [...new Set(rawAllowed.map((x) => String(x || '').trim().toLowerCase()).filter(Boolean))];
     if (normalized.length > 0) return normalized;
   }
   const def = defaultBrainId(rawConfig);
@@ -121,10 +134,7 @@ export function isBrainAllowed(brainId, rawConfig = {}) {
 }
 
 export function isAdminBot(botRoot = process.cwd(), rawConfig = readRawBotConfig(botRoot)) {
-  if (rawConfig?.role === 'user') return false;
-  if (rawConfig?.role === 'admin') return true;
-  const owner = ownerBotName();
-  return Boolean(owner && owner === path.basename(botRoot));
+  return isProposalAdminBot(botRoot, rawConfig);
 }
 
 export function resolveBotName(name, botsDir, config = {}, {
@@ -169,7 +179,7 @@ export function parseBrainCommand(text) {
   const named = raw.replace(/^[@＠]?[^\s，,：:。.!！?？]{1,6}[，,：:\s]+/, '');
   for (const t of named === raw ? [raw] : [raw, named]) {
     const c = t.replace(/[\s。.!！~～?？]+$/u, '');
-    if (/^(大脑|查大脑|看大脑|切换大脑|换大脑)$/.test(c)) return { kind: 'brain_menu' };
+    if (/^(\/brains?|大脑|查大脑|看大脑|切换大脑|换大脑)$/i.test(c)) return { kind: 'brain_menu' };
     if (/^(模型|查模型|看模型|切模型|换模型|有哪些模型)$/.test(c)) return { kind: 'model_menu' };
     if (/^(查|看|切|换)?\s*(gpt|codex)\s*的?\s*模型$|^(gpt|codex)\s*有哪些模型$/i.test(c)) return { kind: 'gpt_model_menu' };
     if (/^(查|看|切|换)?\s*claude\s*的?\s*模型$|^claude\s*有哪些模型$/i.test(c)) return { kind: 'claude_model_menu' };
@@ -282,6 +292,20 @@ export function brainQuotaNotice(brainId, q = null, rawConfig = {}) {
   return `${subject}触发了限流或额度已用完${when ? `，大约${when} 恢复` : '，要过一阵才能恢复'}。${alt}发「额度」可以看当前状态。`;
 }
 
+function allBrainsExhaustedNotice(err) {
+  const list = Array.isArray(err?.exhaustedBrains) ? err.exhaustedBrains : [];
+  const earliestSec = Number(err?.earliestResetsAt) > 0 ? Number(err.earliestResetsAt) / 1000 : 0;
+  const earliestWhen = earliestSec > 0 ? bjWhen(earliestSec) : '';
+  const perBrain = list
+    .map((item) => {
+      const label = BRAIN_LABELS[item.brain] || item.brain;
+      const w = Number(item.resetsAt) > 0 ? bjWhen(Number(item.resetsAt) / 1000) : '';
+      return `${label}${w ? ` 预计${w} 恢复` : ' 冷却中'}`;
+    })
+    .join('；');
+  return `当前可用大脑额度均在冷却中${earliestWhen ? `，预计最快${earliestWhen} 恢复` : '，请稍后再试'}${perBrain ? `（${perBrain}）` : ''}。发「大脑」或「额度」可查看各脑恢复时间。`;
+}
+
 export function formatTurnErrorReply(err, {
   botName = '小助理',
   userNickname = '主人',
@@ -291,6 +315,7 @@ export function formatTurnErrorReply(err, {
 } = {}) {
   if (!isBackground) {
     if (err?.agentFailure === 'auth') return agentLoginNotice(botName);
+    if (err?.allBrainsExhausted) return allBrainsExhaustedNotice(err);
     if (err?.agentFailure === 'agy_quota') return agyQuotaNotice(err.agyQuota, rawConfig);
     if (err?.agentFailure === 'quota') return brainQuotaNotice(inferQuotaBrainId(err), err.quota, rawConfig);
     if (err?.agentFailure === 'model') return modelUnavailableNotice(err.chosenModel?.name || '选的模型');
@@ -301,6 +326,7 @@ export function formatTurnErrorReply(err, {
   }
   const prefix = '🔔 【后台任务执行提醒】\n';
   if (err?.agentFailure === 'auth') return `${prefix}${userNickname}，${agentLoginNotice(botName)}`;
+  if (err?.allBrainsExhausted) return `${prefix}${allBrainsExhaustedNotice(err)}`;
   if (err?.agentFailure === 'agy_quota') return `${prefix}${agyQuotaNotice(err.agyQuota, rawConfig)}`;
   if (err?.agentFailure === 'quota') return `${prefix}${brainQuotaNotice(inferQuotaBrainId(err), err.quota, rawConfig)}`;
   if (err?.agentFailure === 'model') return `${prefix}${modelUnavailableNotice(err.chosenModel?.name || '选的模型')}`;
@@ -578,36 +604,43 @@ export async function brainCommandReply(cmd, pick, rawConfig = {}, { botRoot = p
 
   if (cmd.kind === 'brain_menu') {
     writeStateAt('brain', { menu: { kind: 'brain', at: now, items: brainMenuItems(allowed) } }, botRoot);
-    const modelName = chosen ? chosen.name : defaultName ? `${defaultName}，账号默认` : '账号默认';
+    const agyHealth = agyEnabled ? formatBrainHealthNote('agy', botRoot, now) : '';
+    const baseModelName = chosen ? chosen.name : defaultName ? `${defaultName}，账号默认` : '账号默认';
+    const modelName = agyHealth ? `${baseModelName}；${agyHealth}` : baseModelName;
+    const [codexCat, claudeCat, geminiCat] = await Promise.all([
+      codexEnabled && !gptChosen ? codexCatalog() : null,
+      claudeEnabled && (!claudeChosen || !claudeEffort) ? listClaudeModels({ botRoot, env }) : null,
+      geminiEnabled && !geminiChosen ? listGeminiModels({ botRoot, env }) : null,
+    ]);
     let codexNote = '';
     if (codexEnabled) {
-      const cat = gptChosen ? null : await codexCatalog();
-      const def = cat?.ok ? codexDefaultModel(cat.models, codexCfg) : null;
+      const def = codexCat?.ok ? codexDefaultModel(codexCat.models, codexCfg) : null;
       const eff = gptEffort || codexDefaultEffort(def, codexCfg);
       codexNote = [
         `模型：${gptChosen ? gptChosen.name : def ? `${def.name}，默认` : '默认'}`,
         eff ? `推理：${effortName(eff)}${gptEffort ? '' : '，默认'}` : '',
-        codexQuotaNote(botRoot),
+        formatBrainHealthNote('codex', botRoot, now),
       ].filter(Boolean).join('；');
     }
     let claudeNote = '';
     if (claudeEnabled) {
-      const cat = await listClaudeModels({ botRoot, env });
-      const def = cat.defaultModel;
-      const eff = claudeEffort || cat.defaultEffort;
+      const def = claudeCat?.defaultModel || null;
+      const eff = claudeEffort || claudeCat?.defaultEffort || '';
       claudeNote = [
         `模型：${claudeChosen ? claudeChosen.name : def ? `${def.name}，默认` : '默认'}`,
         eff ? `推理：${effortName(eff)}${claudeEffort ? '' : '，默认'}` : '',
+        formatBrainHealthNote('claude', botRoot, now),
       ].filter(Boolean).join('；');
     }
     let geminiNote = '';
     if (geminiEnabled) {
-      const cat = await listGeminiModels({ botRoot, env });
-      const def = cat.defaultModel;
-      geminiNote = `模型：${geminiChosen ? geminiChosen.name : def ? `${def.name}，默认` : '默认'}`;
+      const def = geminiCat?.defaultModel || null;
+      geminiNote = [
+        `模型：${geminiChosen ? geminiChosen.name : def ? `${def.name}，默认` : '默认'}`,
+        formatBrainHealthNote('gemini', botRoot, now),
+      ].filter(Boolean).join('；');
     }
-    console.log('[大脑菜单] 已发');
-    return brainMenuText({
+    const baseMenu = brainMenuText({
       mode: activeBrain,
       allowed,
       defaultBrain: defBrain,
@@ -617,6 +650,34 @@ export async function brainCommandReply(cmd, pick, rawConfig = {}, { botRoot = p
       geminiNote,
       modelName,
     });
+    const candidates = selectCandidateBrains({
+      preferredBrain: activeBrain,
+      defaultBrain: defBrain,
+      allowedBrains: allowed,
+      botRoot,
+      now,
+    });
+    const activeQuotaState = getBrainQuotaState(activeBrain, botRoot, now);
+    let failoverBanner = '';
+    if (activeQuotaState.blocked) {
+      const recoverMs = activeQuotaState.resetsAt && activeQuotaState.resetsAt > now
+        ? activeQuotaState.resetsAt
+        : activeQuotaState.untilMs;
+      const recoverWhen = recoverMs ? bjWhen(recoverMs / 1000) : '';
+      if (candidates.allBlocked) {
+        const earliestWhen = candidates.earliestResetAt ? bjWhen(candidates.earliestResetAt / 1000) : recoverWhen;
+        failoverBanner = `⚠️ 当前全部可用大脑均处于额度冷却期${earliestWhen ? `，预计最快${earliestWhen} 恢复` : ''}。`;
+      } else if (candidates.preSkipped && candidates[0] && candidates[0] !== activeBrain) {
+        const fromLabel = FAILOVER_BRAIN_NAMES[activeBrain] || BRAIN_LABELS[activeBrain] || activeBrain;
+        const toLabel = FAILOVER_BRAIN_NAMES[candidates[0]] || BRAIN_LABELS[candidates[0]] || candidates[0];
+        failoverBanner = `🔄 自动容灾生效中：首选 ${fromLabel} 额度冷却中，当前消息暂由 ${toLabel} 接管${recoverWhen ? `，预计${recoverWhen} 自动切回` : ''}。`;
+      }
+    }
+    console.log('[大脑菜单] 已发');
+    if (!failoverBanner) return baseMenu;
+    const menuLines = baseMenu.split('\n');
+    menuLines.splice(Math.max(1, menuLines.length - 1), 0, failoverBanner);
+    return menuLines.join('\n');
   }
 
   const wantsGeminiMenu = cmd.kind === 'gemini_model_menu'
@@ -748,9 +809,29 @@ export async function checkCodexIdle({
   const st = readStateAt('brain', botRoot);
   if (st.mode !== 'codex') return false;
   if (codexBusy > 0 || hasInFlight || listPendingAt(botRoot).length > 0) return false;
+  const now = Date.now();
+  const quotaState = getBrainQuotaState('codex', botRoot, now);
+  if (quotaState.blocked) return false;
   const last = Math.max(Number(st.last_used_at) || 0, Number(st.changed_at) || 0);
-  if (Date.now() - last < minutes * 60_000) return false;
-  writeStateAt('brain', { mode: defaultBrainId(rawConfig), changed_at: Date.now(), auto_off_at: Date.now() }, botRoot);
+  const rawQuota = readStateAt('codex_quota', botRoot);
+  const exhaustedWindowResets = [rawQuota?.secondary, rawQuota?.primary]
+    .filter((w) => w && Math.round(Number(w.used_percent ?? w.usedPercent) || 0) >= 100)
+    .map((w) => {
+      const r = Number(w.resets_at ?? w.resetsAt) || 0;
+      return r > 0 && r < 1e11 ? Math.round(r * 1000) : Math.round(r);
+    })
+    .filter((ms) => ms > 0 && ms <= now);
+  const topResetRaw = Number(rawQuota?.resets_at) || 0;
+  const topResetMs = topResetRaw > 0 && topResetRaw < 1e11 ? Math.round(topResetRaw * 1000) : Math.round(topResetRaw);
+  const fallbackHitExpiry = !topResetMs && quotaState.hitAt ? quotaState.hitAt + 15 * 60_000 : 0;
+  const quotaResetAt = Math.max(
+    topResetMs <= now ? topResetMs : 0,
+    fallbackHitExpiry <= now ? fallbackHitExpiry : 0,
+    ...exhaustedWindowResets
+  );
+  const effectiveLast = Math.max(last, quotaResetAt <= now ? quotaResetAt : 0);
+  if (now - effectiveLast < minutes * 60_000) return false;
+  writeStateAt('brain', { mode: defaultBrainId(rawConfig), changed_at: now, auto_off_at: now }, botRoot);
   const span = minutes >= 60 && minutes % 60 === 0 ? `${minutes / 60} 小时` : `${minutes} 分钟`;
   const text = `好一阵（${span}）没用 GPT 了，已经自动切回默认大脑，省点 GPT 额度。要接着用就说「切到 GPT」。`;
   console.log(`[切换大脑] ${span}没用 GPT，自动切回默认大脑`);
@@ -810,11 +891,92 @@ export async function handleSystemCommandTurn({
   }
 
   const botsDir = path.dirname(botRoot);
-  const numbered = (config.digest_style || (memoryReview ? 'numbered' : 'plain')) !== 'plain';
+  let proposalCommand = parseProposalCommand(message_text);
+  let proposalTargetBot = null;
+  if (proposalCommand?.botHint) {
+    const effRaw = rawConfig || readRawBotConfig(botRoot);
+    if (isAdminBot(botRoot, effRaw)) {
+      proposalTargetBot = resolveBotName(proposalCommand.botHint, botsDir, config, { botRoot, rawConfig: effRaw, managed });
+      if (!proposalTargetBot) proposalCommand = null;
+    } else {
+      const want = String(proposalCommand.botHint || '').trim().toLowerCase();
+      const self = path.basename(botRoot);
+      const selfNames = new Set(
+        [self, config?.bot_name, effRaw?.bot_name]
+          .map((x) => String(x || '').trim().toLowerCase())
+          .filter(Boolean)
+      );
+      if (!selfNames.has(want) && !findBotByName(proposalCommand.botHint, { botsDir })) {
+        proposalCommand = null;
+      }
+      proposalTargetBot = null;
+    }
+  }
+
+  if (proposalCommand) {
+    const effRaw = rawConfig || readRawBotConfig(botRoot);
+    if (!isAdminBot(botRoot, effRaw)) {
+      const denied = '⚠️ 当前实例为普通用户角色，提案查看与审批仅限管理员实例操作。';
+      if (from_user_id && context_token) await sendWechatReply(from_user_id, context_token, denied, config);
+      appendLog(`AI回复(提案): ${denied}`);
+      return true;
+    }
+    if (managed) {
+      const id = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+      const file = path.join(botRoot, 'data', 'requests', `${id}.json`);
+      try {
+        cleanOldRequests(botRoot);
+        writeJsonAtomic(file, {
+          id,
+          type: 'proposal',
+          action: proposalCommand.type,
+          index: proposalCommand.index ?? null,
+          bot: proposalTargetBot,
+          from_user_id,
+          context_token,
+          at: Date.now(),
+        });
+        console.log(`[管理指令] 提案 ${proposalCommand.type}${proposalCommand.index ? ` #${proposalCommand.index}` : ''}：已交给管理服务`);
+        setTimeout(() => {
+          if (!fs.existsSync(file)) return;
+          fs.rmSync(file, { force: true });
+          sendWechatReply(from_user_id, context_token, '这条指令暂时没人处理（管理服务没在运行），管理员会收到告警。稍后再发一次试试。', config)
+            .catch((err) => console.error('[回复管理指令失败]:', err.message));
+        }, requestWaitMs).unref();
+      } catch (err) {
+        console.error('[管理指令转交失败]:', err.message);
+        if (from_user_id && context_token) {
+          await sendWechatReply(from_user_id, context_token, '这条指令没有转交成功，原因记在日志里了，稍后再试一次。', config);
+        }
+      }
+      return true;
+    }
+    let reply;
+    try {
+      const targetRoot = proposalTargetBot ? path.join(botsDir, proposalTargetBot) : botRoot;
+      reply = handleProposalCommand(proposalCommand, {
+        botRoot: targetRoot,
+        rawConfig: effRaw,
+        now: Date.now(),
+      });
+      console.log(`[提案命令] ${proposalCommand.type}${proposalCommand.index ? ` #${proposalCommand.index}` : ''}：已处理`);
+    } catch (err) {
+      console.error('[提案命令失败]:', err.message);
+      reply = `提案命令执行失败：${err.message}`;
+    }
+    if (reply) {
+      if (from_user_id && context_token) await sendWechatReply(from_user_id, context_token, reply, config);
+      appendLog(`AI回复(提案): ${reply}`);
+      return true;
+    }
+  }
+  const effRawForMem = rawConfig || readRawBotConfig(botRoot);
+  const defaultDigestStyle = (memoryReview || (managed && isAdminBot(botRoot, effRawForMem))) ? 'numbered' : 'plain';
+  const numbered = (config.digest_style || defaultDigestStyle) !== 'plain';
   let memoryCommand = (memoryReview || managed) && numbered ? parseMemoryCommand(message_text) : null;
   let showBot = null;
   if (memoryCommand?.name) {
-    showBot = resolveBotName(memoryCommand.name, botsDir, config, { botRoot, rawConfig, managed });
+    showBot = resolveBotName(memoryCommand.name, botsDir, config, { botRoot, rawConfig: effRawForMem, managed });
     if (!showBot) memoryCommand = null;
   } else if (memoryCommand?.type === 'show') {
     showBot = path.basename(botRoot);
@@ -829,6 +991,7 @@ export async function handleSystemCommandTurn({
         id,
         type: memoryCommand.type,
         bot: showBot,
+        ...(memoryCommand.full ? { full: true } : {}),
         items: memoryCommand.items,
         scope: memoryCommand.scope,
         from_user_id,
@@ -855,7 +1018,7 @@ export async function handleSystemCommandTurn({
     let reply;
     try {
       reply = memoryCommand.type === 'show'
-        ? showChanges({ botsDir, bot: showBot })
+        ? showChanges({ botsDir, bot: showBot, full: Boolean(memoryCommand.full) })
         : undoItems(memoryCommand.items, { botsDir, scope: memoryCommand.scope });
       console.log(`[记忆命令] ${memoryCommand.type === 'show' ? '查看改动' : '撤销'}：已处理`);
     } catch (err) {

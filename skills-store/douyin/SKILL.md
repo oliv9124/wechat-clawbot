@@ -15,7 +15,7 @@ python3 .agents/skills/douyin/scripts/douyin.py "<抖音链接或分享文本>" 
 
 - 视频下载到 `data/downloads/douyin/`，接着自动转出逐字稿（要排队，视频长就慢一些）。只要视频、不要文字时加 `--no-transcribe`。
 - 输出是 JSON：`video_path` 视频文件、`text` 逐字稿、`summary` 要点。
-- 先用原生视频卡片把视频发给用户，再发要点和逐字稿。
+- 在回复末尾单独一行附上 `file://<video_path>`，系统会自动按原生可播放视频卡片发给用户（不要手动调用底层发送函数，避免重复发送）。
 
 ## 凭证
 

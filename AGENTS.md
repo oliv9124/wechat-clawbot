@@ -44,7 +44,24 @@
 * 专题和核心档案里每条末尾标最后一次聊到的日期（如 `〔11-05〕`）；用户说"一直记住"的条目开头加 `📌`。
 * 超了上限不要自己删：每晚整理会把旧的、细节的条目原样搬去资料库（只搬不删，程序核对）。
 * 每次改动都会存进记忆历史，用户可以在微信里回「记忆改动」查看、回「撤销记忆 N」撤销。
+* **规则、虚拟环境与夜间自进化机制**：
+  - Python 第三方包安装在当前实例 `.venv` 中，调用第三方库时使用 `./.venv/bin/python3`。
+  - 行为规则 `.agents/rules/*.md` 上限 12 个文件（单文件 `<= 1200` 字，总计 `<= 6000` 字），同类规则优先合并精炼；`topics.json` 单专题关键词上限 60 个（中文 `>= 2` 字，英文 `>= 3` 字符），系统同时支持按专题标题辅助召回。
+  - 每晚记忆整理后，复盘器结合 `data/history/events_*.jsonl` 与 `data/probes/golden.json` 回归探针自动更新 `.agents/rules/*.md` 与 `topics.json`（未过时带错因补考 1 次，仍未过则拦截并在早报提醒；已生效改动可撤销），涉及技能或代码的改动写入 `data/proposals/` 待用户审批。
 
 ## 8. 程序代码变更准则
 * **不主动改程序代码**：`core/`、`deploy/`、`scripts/`、`skills-store/` 和这份规则文件不要自己动手改。发现程序有问题，向用户说清楚问题和建议，由用户决定；用户明确要求时，先说明改哪些文件、有什么风险，确认后再改，并说明要重启服务才生效。
 * **可以直接改的**：自己实例目录里的 `tasks.js`、`data/reminders.json` 和记忆文件。
+
+## 9. 结构硬门禁路由表 (Structural Gates)
+所有架构分层、字数预算、跨脑规则与公开构建无泄露约束均由确定性脚本和回归测试执行校验（`npm run check` 一键触发）：
+
+| 仓库硬约束 / Invariant | 确定性检查入口 (Script / Test) |
+| :--- | :--- |
+| 全仓 ESM 语法与结构门禁总入口 | `scripts/check.mjs` |
+| `core/` 模块依赖无环 (DAG)、分层边界、记忆/规则预算、文档门禁路径与公开版零泄露干跑 | `scripts/check_guards.mjs`、`test/rules_parity_and_guards.test.mjs` |
+| 跨大脑 `.agents/rules/*.md` 加载一致性与续接会话哈希重同步 | `test/rules_parity_and_guards.test.mjs`、`scripts/verify_scenarios/cross-brain-rules.mjs` |
+| Webhook 鉴权、突发消息合并与本地 iLink 投递闭环 | `test/routine_live.test.mjs`、`test/routine_split.test.mjs` |
+| 媒体投递实例目录边界与防软链接越界 | `test/routine_split.test.mjs` |
+| 实例角色与 `allowed_brains` 权限隔离、凭证健康检查 | `test/routine_split.test.mjs`、`test/auth_admin.test.mjs` |
+| 记忆体积上限 (`MEMORY.md <= 3000` 字、专题 `<= 5000` 字) 与只搬不删校验 | `test/memory_slim.test.mjs` |

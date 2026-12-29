@@ -2,12 +2,14 @@ const keepNoProxy = (v) => [...new Set(['127.0.0.1', 'localhost', ...String(v ||
 process.env.NO_PROXY = keepNoProxy(process.env.NO_PROXY);
 process.env.no_proxy = keepNoProxy(process.env.no_proxy);
 
+import fs from 'node:fs';
 import http from 'node:http';
 import crypto from 'node:crypto';
+import path from 'node:path';
 import { sendWechatReply, sendWechatTyping, loadConfig, loadRuntimeState, saveRuntimeState, describeText } from './wechat_reply.js';
 import { enqueueInbox, listPending, finishInbox, retryOrFailInbox, requeueProcessing, messageIdFromFileName } from './inbox.js';
 import { RESET_MARKER } from './memory_config.js';
-import { memoryMode, useStandaloneHistory } from './memory_history.js';
+import { memoryMode, useStandaloneHistory, parseMemoryCommand } from './memory_history.js';
 import { raiseAlert } from './alert.js';
 import { cleanupOldSessions, referencedIds, describeCleanup } from './session_cleanup.js';
 import { menuPick } from './brain_menu.js';
@@ -17,6 +19,7 @@ import {
   createDeliverer, deliverFastTurnResult, runBackgroundTurnDelivery,
 } from './routine/delivery.js';
 import { createChatLogger } from './routine/memory_loader.js';
+import { recordActiveRuleHits } from './routine/proposals.js';
 import {
   BRAIN_LABELS, readRawBotConfig, isBrainAllowed, parseBrainCommand, formatTurnErrorReply,
   brainCommandReply, checkCodexIdle, handleCredentialTurn, handleSystemCommandTurn,
@@ -26,6 +29,19 @@ import {
   saveTurnConversation, buildTurnPrompts, executeBrainTurn,
 } from './brains/index.js';
 import { getCodexHome } from './brains/codex.js';
+import {
+  collectPostTurnEvents,
+  diffNewlyUndoneItems,
+  extractPreloadedTopicsFromPrompt,
+  findLastBotReplyAt,
+  flushPendingTelemetry,
+  recordSlowTask90s,
+  recordUndoFeedback,
+  schedulePostTurnTelemetry,
+  snapshotReviewUndoneItems,
+} from './telemetry.js';
+
+export { flushPendingTelemetry };
 
 const botRoot = process.cwd();
 const MEMORY_MODE = memoryMode(botRoot);
@@ -61,10 +77,19 @@ let pumping = false;
 let mainConversationBusy = false;
 let mainConversationGeneration = 0;
 let mainBusyEpoch = 0;
+let lastBotReplyAt = findLastBotReplyAt(botRoot);
 let sideConversation = { epoch: -1, generation: -1, id: null, brain: null, running: false };
 const resetSideConversation = (epoch = -1) => {
   sideConversation = { epoch, generation: mainConversationGeneration, id: null, brain: null, running: false };
 };
+
+function countPendingManagerRequests() {
+  try {
+    return fs.readdirSync(path.join(botRoot, 'data', 'requests')).filter((f) => f.endsWith('.json')).length;
+  } catch {
+    return 0;
+  }
+}
 
 async function handleWechatTask(task) {
   const { from_user_id, message_text, context_token } = task;
@@ -94,6 +119,7 @@ async function handleWechatTask(task) {
   }
 
   if (await handleCredentialTurn({ task, config, botRoot, appendLog })) {
+    lastBotReplyAt = Date.now();
     console.log('====================================================\n');
     return null;
   }
@@ -102,6 +128,7 @@ async function handleWechatTask(task) {
 
   if (RESET_COMMAND.test(message_text)) {
     mainConversationGeneration++;
+    lastBotReplyAt = 0;
     resetSideConversation(mainConversationBusy ? mainBusyEpoch : -1);
     resetAllBrainConversations(botRoot);
     appendLog(RESET_MARKER);
@@ -112,11 +139,36 @@ async function handleWechatTask(task) {
     return null;
   }
 
+  const parsedMemCmd = (MEMORY_REVIEW || MANAGED) ? parseMemoryCommand(message_text) : null;
+  const isUndoCommand = parsedMemCmd?.type === 'undo';
+  const undoBeforeMap = isUndoCommand && MEMORY_REVIEW ? snapshotReviewUndoneItems(botRoot) : null;
+  const reqCountBefore = isUndoCommand && MANAGED ? countPendingManagerRequests() : 0;
+
   if (await handleSystemCommandTurn({
     task, config, rawConfig, botRoot,
     memoryReview: MEMORY_REVIEW, managed: MANAGED, requestWaitMs: REQUEST_WAIT_MS,
     coolingSeconds: pushRateLimiter.isCoolingDown(), backgroundTasks, appendLog,
   })) {
+    if (isUndoCommand) {
+      if (MEMORY_REVIEW) {
+        const newlyUndone = diffNewlyUndoneItems(botRoot, undoBeforeMap);
+        if (newlyUndone.length > 0) {
+          schedulePostTurnTelemetry(() => recordUndoFeedback({
+            botRoot,
+            userMessage: message_text,
+            undoneItems: newlyUndone,
+          }));
+        }
+      } else if (MANAGED && countPendingManagerRequests() > reqCountBefore) {
+        schedulePostTurnTelemetry(() => recordUndoFeedback({
+          botRoot,
+          userMessage: message_text,
+          undoneItems: parsedMemCmd.items,
+          delegatedToManager: true,
+        }));
+      }
+    }
+    lastBotReplyAt = Date.now();
     console.log('====================================================\n');
     return null;
   }
@@ -135,6 +187,7 @@ async function handleWechatTask(task) {
       await sendWechatReply(from_user_id, context_token, dupNotice, config);
       await sendWechatTyping(from_user_id, context_token, 2, config);
     }
+    lastBotReplyAt = Date.now();
     console.log('====================================================\n');
     return null;
   }
@@ -143,6 +196,7 @@ async function handleWechatTask(task) {
     const reply = await brainCommandReply(brainCmd, menuChoice, rawConfig, { botRoot });
     appendLog(`AI回复(实时): ${reply}`);
     if (context_token) await sendWechatReply(from_user_id, context_token, reply, config);
+    lastBotReplyAt = Date.now();
     console.log('====================================================\n');
     return null;
   }
@@ -151,6 +205,7 @@ async function handleWechatTask(task) {
   if (turnBrain.blockedReply) {
     appendLog(`AI回复(实时): ${turnBrain.blockedReply}`);
     if (context_token) await sendWechatReply(from_user_id, context_token, turnBrain.blockedReply, config);
+    lastBotReplyAt = Date.now();
     console.log('====================================================\n');
     return null;
   }
@@ -169,6 +224,7 @@ async function handleWechatTask(task) {
 
   const prompts = buildTurnPrompts({
     brainId: brain, currentConvId, codexState, messageText: message_text,
+    voiceFiles: task.voice_files,
     userNickname, personaDesc, forbiddenPrompt, botRoot,
   });
   const rememberConversation = (res) => saveTurnConversation(res, {
@@ -178,6 +234,9 @@ async function handleWechatTask(task) {
 
   activeBackgroundTasks.add(taskKey);
   const startedAt = Date.now();
+  const priorBotReplyAt = lastBotReplyAt;
+  const preloadedTopics = extractPreloadedTopicsFromPrompt(prompts.promptHead, botRoot);
+  const turnTelemetryId = `t-${startedAt.toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
   const replyTagsFile = newReplyTagsFile(botRoot);
 
   const agentPromise = executeBrainTurn({
@@ -230,6 +289,28 @@ async function handleWechatTask(task) {
       rememberConversation,
       formatSyncError: (err) => formatTurnErrorReply(err, { botName, userNickname, rawConfig, timeoutMs: AGENT_TIMEOUT_MS, isBackground: false }),
     });
+    lastBotReplyAt = Date.now();
+    const turnRes = raceResult.res || null;
+    schedulePostTurnTelemetry(async () => {
+      const collected = await collectPostTurnEvents({
+        botRoot,
+        brainId: turnRes?.brain || brain,
+        requestedBrainId: brain,
+        conversationId: turnRes?.conversationId || currentConvId,
+        turnStartedAt: startedAt,
+        priorBotReplyAt,
+        preloadedTopics,
+        userMessage: message_text,
+        turnResult: turnRes,
+        turnId: turnTelemetryId,
+      });
+      recordActiveRuleHits(botRoot, {
+        userMessage: message_text,
+        replyText: turnRes?.reply || '',
+        events: collected?.events || [],
+      });
+      return collected;
+    });
     console.log('====================================================\n');
     return null;
   }
@@ -241,6 +322,9 @@ async function handleWechatTask(task) {
     resetSideConversation(mainBusyEpoch);
   }
   backgroundTasks.set(taskKey, startedAt);
+
+  let slowAgentResult = null;
+  agentPromise.then((res) => { slowAgentResult = res; }, () => {});
 
   const handoff = await runBackgroundTurnDelivery({
     agentPromise,
@@ -266,7 +350,51 @@ async function handleWechatTask(task) {
         mainConversationBusy = false;
         resetSideConversation(-1);
       }
+      lastBotReplyAt = Date.now();
+      schedulePostTurnTelemetry(async () => {
+        const collected = await collectPostTurnEvents({
+          botRoot,
+          brainId: slowAgentResult?.brain || brain,
+          requestedBrainId: brain,
+          conversationId: slowAgentResult?.conversationId || currentConvId,
+          turnStartedAt: startedAt,
+          priorBotReplyAt,
+          skipUserCorrection: true,
+          preloadedTopics,
+          userMessage: message_text,
+          turnResult: slowAgentResult,
+          turnId: turnTelemetryId,
+        });
+        recordActiveRuleHits(botRoot, {
+          userMessage: message_text,
+          replyText: slowAgentResult?.reply || '',
+          events: collected?.events || [],
+        });
+        return collected;
+      });
     },
+  });
+  schedulePostTurnTelemetry(async () => {
+    recordSlowTask90s({
+      botRoot,
+      userMessage: message_text,
+      brain,
+      turnId: turnTelemetryId,
+      softTimeoutMs: SOFT_TIMEOUT_MS,
+      taskLabel,
+    });
+    await collectPostTurnEvents({
+      botRoot,
+      brainId: brain,
+      requestedBrainId: null,
+      conversationId: null,
+      turnStartedAt: startedAt,
+      priorBotReplyAt,
+      preloadedTopics,
+      userMessage: message_text,
+      turnResult: null,
+      turnId: turnTelemetryId,
+    });
   });
   console.log('====================================================\n');
   return handoff;
@@ -433,6 +561,7 @@ server.listen(PORT, HOST, () => {
   setInterval(pump, 1000);
   setInterval(
     () => checkCodexIdle({ botRoot, hasInFlight: inFlightMessageIds.size > 0, pushRateLimiter, appendLog })
+      .then((switched) => { if (switched) lastBotReplyAt = Date.now(); })
       .catch((err) => console.error('[切换大脑] 检查出错:', err.message)),
     Number(process.env.ROUTINE_CODEX_IDLE_CHECK_MS) || 60_000
   );

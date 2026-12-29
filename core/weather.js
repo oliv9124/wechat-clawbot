@@ -38,6 +38,110 @@ export const WMO_MAP = {
 
 const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
 
+const ISO_DATE_HOUR_RE = /^(\d{4}-\d{2}-\d{2})T(\d{2})(?::\d{2})?/;
+
+function parseDateHour(str) {
+  if (typeof str !== 'string') return null;
+  const m = ISO_DATE_HOUR_RE.exec(str);
+  if (!m) return null;
+  const hour = Number(m[2]);
+  if (hour < 0 || hour > 23) return null;
+  return { date: m[1], hour };
+}
+
+// 降水严重度分级：避免数值更大的轻微阵雨(80)压过中雨(63)/大雨(65)/大雪(75)
+const PRECIP_SEVERITY = {
+  51: 1, 53: 1, 56: 1, 61: 1, 71: 1, 77: 1, 80: 1, 85: 1,
+  55: 2, 57: 2, 63: 2, 66: 2, 73: 2, 81: 2,
+  65: 3, 67: 3, 75: 3, 82: 3, 86: 3,
+  95: 4, 96: 4, 99: 4,
+};
+
+function isHeavierPrecip(nextCode, curCode) {
+  if (curCode === null) return true;
+  const nextRank = PRECIP_SEVERITY[nextCode] ?? 1;
+  const curRank = PRECIP_SEVERITY[curCode] ?? 1;
+  return nextRank !== curRank ? nextRank > curRank : nextCode > curCode;
+}
+
+/**
+ * 从今日剩余时段逐小时数据中提炼：
+ * 1. 今日剩余时段最大降水概率与累计降水量（排除已过去的凌晨时段，避免早间播报把半夜下过的雨当成白天预报）；
+ * 2. 剩余白天主导天气代码（避免 08:15 瞬时露太阳就把全天多云误报成大部晴朗）。
+ */
+export function summarizeRemainingDay(hourly, currentTimeStr) {
+  const curParts = hourly ? parseDateHour(currentTimeStr) : null;
+  if (!curParts) {
+    return { rainProb: null, remainingRainMm: null, dominantCode: null };
+  }
+  const { date: todayStr, hour: nowHour } = curParts;
+
+  const times = Array.isArray(hourly.time) ? hourly.time : [];
+  const probs = Array.isArray(hourly.precipitation_probability) ? hourly.precipitation_probability : [];
+  const mms = Array.isArray(hourly.precipitation) ? hourly.precipitation : [];
+  const codes = Array.isArray(hourly.weather_code) ? hourly.weather_code : [];
+
+  const remProbs = [];
+  let remRainMm = 0;
+  let hasMm = false;
+  const focusEndHour = nowHour <= 20 ? 20 : 23;
+  const focusHours = [];
+
+  for (let i = 0; i < times.length; i++) {
+    const slot = parseDateHour(times[i]);
+    if (!slot || slot.date !== todayStr || slot.hour < nowHour) continue;
+
+    const p = num(probs[i]);
+    const mm = num(mms[i]);
+    const code = num(codes[i]);
+
+    if (p !== null) remProbs.push(p);
+    if (mm !== null && mm >= 0) {
+      remRainMm += mm;
+      hasMm = true;
+    }
+    if (slot.hour <= focusEndHour && code !== null) {
+      focusHours.push({ code, prob: p, mm });
+    }
+  }
+
+  let dominantCode = null;
+  if (focusHours.length > 0) {
+    // 有实质降水（降水概率 >= 40% 且单小时降水量 >= 0.2mm；缺失某一项时按另一项判断）时优先呈现最重降水天气
+    let rainCode = null;
+    for (const h of focusHours) {
+      const probOk = h.prob === null || h.prob >= 40;
+      const mmOk = h.mm === null || h.mm >= 0.2;
+      if (h.code >= 51 && probOk && mmOk) {
+        if (isHeavierPrecip(h.code, rainCode)) rainCode = h.code;
+      }
+    }
+    if (rainCode !== null) {
+      dominantCode = rainCode;
+    } else {
+      const freq = new Map();
+      for (const h of focusHours) {
+        // 排除 0mm 或极低概率的毛毛雨噪点码，按阴/多云归类
+        const normalized = h.code >= 51 ? 3 : h.code;
+        freq.set(normalized, (freq.get(normalized) || 0) + 1);
+      }
+      let bestCount = -1;
+      for (const [code, count] of freq.entries()) {
+        if (count > bestCount) {
+          bestCount = count;
+          dominantCode = code;
+        }
+      }
+    }
+  }
+
+  return {
+    rainProb: remProbs.length > 0 ? Math.max(...remProbs) : null,
+    remainingRainMm: hasMm ? Number(remRainMm.toFixed(1)) : null,
+    dominantCode,
+  };
+}
+
 /**
  * 抓取指定经纬度的实时与全天天气（失败自动重试一次）。
  * 返回 { success, cityName, summary, details }；success 为 false 时 summary 只说明"暂时没拿到"。
@@ -46,7 +150,7 @@ const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
  * @param {string} cityName 城市/区域名称
  */
 export async function fetchWeather(lat, lon, cityName) {
-  const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max&timezone=Asia%2FShanghai`;
+  const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m&hourly=precipitation_probability,precipitation,weather_code&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max&forecast_days=2&timezone=auto`;
 
   let data = null;
   let lastError = null;
@@ -70,13 +174,26 @@ export async function fetchWeather(lat, lon, cityName) {
 
   const cur = data.current;
   const daily = data.daily || {};
-  const code = num(cur.weather_code);
-  const weatherDesc = code === null ? '天气状况未知' : WMO_MAP[code] || `天气状况未知（代码 ${code}）`;
+  const rem = summarizeRemainingDay(data.hourly, cur.time);
+
+  const curParts = parseDateHour(cur.time);
+  const dailyTimes = Array.isArray(daily.time) ? daily.time : [];
+  const matchedDailyIdx = curParts ? dailyTimes.indexOf(curParts.date) : -1;
+  const todayIdx = matchedDailyIdx >= 0 ? matchedDailyIdx : 0;
+
+  const currentCode = num(cur.weather_code);
+  const currentWeatherDesc =
+    currentCode === null ? '天气状况未知' : WMO_MAP[currentCode] || `天气状况未知（代码 ${currentCode}）`;
+  const effectiveCode = rem.dominantCode ?? currentCode;
+  const weatherDesc =
+    effectiveCode === null ? '天气状况未知' : WMO_MAP[effectiveCode] || `天气状况未知（代码 ${effectiveCode}）`;
+
   const temp = num(cur.temperature_2m);
   const feel = num(cur.apparent_temperature);
-  const minT = num(daily.temperature_2m_min?.[0]);
-  const maxT = num(daily.temperature_2m_max?.[0]);
-  const rainProb = num(daily.precipitation_probability_max?.[0]);
+  const minT = num(daily.temperature_2m_min?.[todayIdx]);
+  const maxT = num(daily.temperature_2m_max?.[todayIdx]);
+  const rainProb = rem.rainProb ?? num(daily.precipitation_probability_max?.[todayIdx]);
+  const remainingRainMm = rem.remainingRainMm;
   const humidity = num(cur.relative_humidity_2m);
   const wind = num(cur.wind_speed_10m);
 
@@ -85,13 +202,16 @@ export async function fetchWeather(lat, lon, cityName) {
   if (temp !== null) parts.push(`当前气温 ${Math.round(temp)}℃${feel !== null ? `（体感 ${Math.round(feel)}℃）` : ''}`);
   if (minT !== null && maxT !== null) parts.push(`全天 ${Math.round(minT)}℃~${Math.round(maxT)}℃`);
   if (humidity !== null) parts.push(`相对湿度 ${Math.round(humidity)}%`);
-  if (rainProb !== null) parts.push(`降水概率 ${Math.round(rainProb)}%`);
+  if (rainProb !== null) {
+    const label = rem.rainProb !== null ? '今日剩余时段降水概率' : '降水概率';
+    parts.push(`${label} ${Math.round(rainProb)}%`);
+  }
   if (wind !== null) parts.push(`风速 ${Math.round(wind)}km/h`);
 
   return {
     success: true,
     cityName,
     summary: `${parts.join('，')}。`,
-    details: { weatherDesc, temp, feel, minT, maxT, rainProb, humidity, wind },
+    details: { weatherDesc, currentWeatherDesc, temp, feel, minT, maxT, rainProb, remainingRainMm, humidity, wind },
   };
 }

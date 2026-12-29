@@ -12,6 +12,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { snapshotAll, syncBotDigests, showChanges, undoItems, discoverBots, ownerBotName, insideBot, readBotFile, writeJsonForBot } from './memory_history.js';
 import { sendWechatReply, loadBotSettings } from './wechat_reply.js';
+import { handleManagedProposalRequest, isAdminBot } from './routine/proposals.js';
 
 const PROJECT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const BOTS_DIR = process.env.CLAWBOT_BOTS_DIR || path.join(PROJECT_DIR, 'bots');
@@ -26,7 +27,7 @@ const SEND_TIMEOUT_MS = 30_000;
 function raiseAlert(kind, detail) {
   const admin = ownerBotName();
   const bots = discoverBots(BOTS_DIR);
-  const botRoot = bots.find((b) => path.basename(b) === admin) || bots[0];
+  const botRoot = bots.find((b) => path.basename(b) === admin) || bots.find((b) => isAdminBot(b)) || bots[0];
   if (!botRoot) return;
   try {
     writeJsonForBot(botRoot, path.join(botRoot, 'data', 'alerts', `${Date.now()}-manager.json`), { kind, detail: String(detail).slice(0, 300), at: Date.now() });
@@ -36,15 +37,16 @@ function raiseAlert(kind, detail) {
 }
 
 // 管理员的消息服务认「X改动」时要知道有哪些机器人：只写进管理员自己的目录（别的机器人看不到彼此）
-function writeBotNames(bots, admin) {
-  const adminRoot = bots.find((b) => path.basename(b) === admin);
-  if (!adminRoot) return;
-  const names = bots.filter((b) => b !== adminRoot).map((b) => ({ bot: path.basename(b), name: loadBotSettings(b).bot_name || path.basename(b) }));
-  const file = path.join(adminRoot, 'data', 'state', 'manager_bots.json');
-  let old = null;
-  try { old = fs.readFileSync(file, 'utf-8'); } catch {}
-  if (old !== null && old === JSON.stringify(names, null, 2)) return;
-  writeJsonForBot(adminRoot, file, names);
+export function writeBotNames(bots, admin) {
+  const adminRoots = bots.filter((b) => path.basename(b) === admin || isAdminBot(b));
+  for (const adminRoot of adminRoots) {
+    const names = bots.filter((b) => b !== adminRoot).map((b) => ({ bot: path.basename(b), name: loadBotSettings(b).bot_name || path.basename(b) }));
+    const file = path.join(adminRoot, 'data', 'state', 'manager_bots.json');
+    let old = null;
+    try { old = fs.readFileSync(file, 'utf-8'); } catch {}
+    if (old !== null && old === JSON.stringify(names, null, 2)) continue;
+    writeJsonForBot(adminRoot, file, names);
+  }
 }
 
 let lastSnapshotAlertAt = 0;
@@ -81,20 +83,44 @@ async function handleRequest(botRoot, req, admin, bots) {
     console.warn(`[管理指令] ${bot}：是 ${Math.round((Date.now() - Number(req.at || 0)) / 60000)} 分钟以前的，不再处理`);
     return;
   }
+  const isCallerAdmin = bot === admin || isAdminBot(botRoot);
   let reply;
   if (req.type === 'show') {
     const target = req.bot || bot;
-    if (target !== bot && bot !== admin) reply = '只有管理员能看别的机器人的改动。';
+    if (target !== bot && !isCallerAdmin) reply = '只有管理员能看别的机器人的改动。';
     else if (!bots.some((b) => path.basename(b) === target)) reply = '没有找到这个机器人。';
-    else reply = showChanges({ botsDir: BOTS_DIR, bot: target, viewer: bot });
+    else reply = showChanges({ botsDir: BOTS_DIR, bot: target, viewer: bot, full: Boolean(req.full) });
   } else if (req.type === 'undo') {
     const items = req.items === 'all' ? 'all' : (Array.isArray(req.items) ? req.items.map(Number).filter(Number.isInteger) : []);
     reply = items === 'all' || items.length ? undoItems(items, { botsDir: BOTS_DIR, viewer: bot, scope: req.scope === 'all' ? 'all' : 'memory' }) : '没看懂要撤销第几条。';
+  } else if (req.type === 'proposal') {
+    if (!isCallerAdmin) {
+      reply = '⚠️ 当前实例为普通用户角色，提案查看与审批仅限管理员实例操作。';
+    } else {
+      const displayNames = {};
+      for (const bRoot of bots) {
+        const bn = path.basename(bRoot);
+        displayNames[bn] = loadBotSettings(bRoot).bot_name || bn;
+      }
+      reply = handleManagedProposalRequest({
+        bots,
+        admin: admin || bot,
+        targetBot: req.bot || null,
+        cmd: { type: req.action, index: req.index !== null && req.index !== undefined ? Number(req.index) : null },
+        displayNames,
+      });
+    }
   } else {
     return;
   }
   await withTimeout(sendWechatReply(req.from_user_id, req.context_token, reply, cfg, { botDir: botRoot }), SEND_TIMEOUT_MS);
-  console.log(`[管理指令] ${bot}：${req.type === 'show' ? `查看${req.bot && req.bot !== bot ? ` ${req.bot} 的` : ''}改动` : '撤销'}，已回复`);
+  const actionLabel =
+    req.type === 'show'
+      ? `查看${req.bot && req.bot !== bot ? ` ${req.bot} 的` : ''}改动`
+      : req.type === 'proposal'
+        ? `提案(${req.action}${req.index ? ` #${req.index}` : ''})`
+        : '撤销';
+  console.log(`[管理指令] ${bot}：${actionLabel}，已回复`);
 }
 
 let requestsRunning = false;

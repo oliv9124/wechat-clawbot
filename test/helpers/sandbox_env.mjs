@@ -43,11 +43,21 @@ function resolveScratchBase() {
   throw new Error('No executable scratch directory available for test binaries');
 }
 
+const STRIPPED_AMBIENT_ENV_KEYS = new Set([
+  'PATH',
+  'CLAWBOT_CODEX_EXE',
+  'CLAWBOT_CODEX_HOME',
+  'CLAWBOT_CLAUDE_EXE',
+  'CLAWBOT_GEMINI_EXE',
+  'CLAWBOT_AGY_EXE',
+  'BOT_CONFIG_PATH',
+]);
+
 export function buildEnvWithBin(binDir, extra = {}) {
   const base = {};
   const existingPath = process.env.PATH || '';
   for (const [k, v] of Object.entries(process.env)) {
-    if (k !== 'PATH') base[k] = v;
+    if (!STRIPPED_AMBIENT_ENV_KEYS.has(k)) base[k] = v;
   }
   base.PATH = existingPath ? `${binDir}:${existingPath}` : binDir;
   return { ...base, ...extra };

@@ -184,7 +184,7 @@ for _b in $ALL_BOTS; do
 done
 
 MANAGED_MEMORY=0
-if [ -n "$ALL_ADMIN_BOTS" ] && [ -n "$ALL_USER_BOTS" ]; then
+if { [ -n "$ALL_ADMIN_BOTS" ] && [ -n "$ALL_USER_BOTS" ]; } || { [ -n "$(owner_bot)" ] && [ -n "$ALL_USER_BOTS" ]; }; then
   MANAGED_MEMORY=1
 fi
 

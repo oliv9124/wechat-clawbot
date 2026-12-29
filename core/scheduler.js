@@ -3,7 +3,18 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { sendWechatReply, uploadAndSendWechatImage, loadConfig, loadRuntimeState, saveRuntimeState, describeText, describePath, writeJsonAtomic } from './wechat_reply.js';
-import { loadTopicsConfig, textAfterLastReset, listMemoryFiles, capForLoading, charCount, MEMORY_MAX_CHARS, TOPIC_MAX_CHARS } from './memory_config.js';
+import {
+  loadTopicsConfig,
+  textAfterLastReset,
+  listMemoryFiles,
+  capForLoading,
+  charCount,
+  normalizeLine,
+  memoryKind,
+  TIMELINE_DIR,
+  MEMORY_MAX_CHARS,
+  TOPIC_MAX_CHARS,
+} from './memory_config.js';
 import {
   prepareWorkCopy, discardWorkCopy, collectChanges, checkChanges, applyChanges, slimFile, overLimitFiles, agyPlanAgent,
   numberMemory, parseChangeList, applyChangeList,
@@ -12,6 +23,7 @@ import { memoryMode, useStandaloneHistory, snapshotAll, buildDigest, markDigestD
 import { raiseAlert } from './alert.js';
 import { AGY_STREAM_ARGS, agyInputLine, agyOutcome, recordAgentResult } from './agent_health.js';
 import { callAiCopy } from './ai_copy.js';
+import { runNightlyEvolution } from './evolution.js';
 
 const botRoot = process.cwd();
 
@@ -642,7 +654,8 @@ async function checkNightlyMemoryConsolidation() {
   const day = getBeijingInfo(new Date(Date.now() - 86400000)).dateStr;
   const st = consolidationState();
   if (st.day === day) {
-    if (st.result === 'ok' || st.result === 'skipped' || (st.attempts || 0) >= MAX_ATTEMPTS) return;
+    if (st.result === 'ok' || st.result === 'skipped') return;
+    if (st.result !== 'partial' && (st.attempts || 0) >= MAX_ATTEMPTS) return;
     if (st.next_try_at && Date.now() < st.next_try_at) return;
   }
 
@@ -655,52 +668,154 @@ async function checkNightlyMemoryConsolidation() {
     })
     .finally(() => {
       consolidationRunning = false;
+      const afterSt = consolidationState();
+      if (afterSt.day === day && afterSt.result === 'partial' && !afterSt.next_try_at) {
+        const contTimer = setTimeout(() => {
+          checkNightlyMemoryConsolidation().catch((e) => console.error('[记忆固化分段续跑异常]:', e.message));
+        }, 50);
+        contTimer.unref?.();
+      }
     });
 }
 
 const LOG_ENTRY_SPLIT = /\n(?=\[\d{4}-\d{2}-\d{2}T)/;
 
-// 按天日志 → 整理用的对话记录：只留用户和助手说的话，不带微信用户 ID，时间只留到分钟（北京时间）
+// 按天日志 → 整理用的对话记录：只留用户和助手说的话，不带微信用户 ID，时间只留到分钟（北京时间），保留原始毫秒时间戳供侧车异常对齐
 function transcriptEntries(raw, userNickname, botName) {
   const entries = [];
   for (const block of textAfterLastReset(raw).split(LOG_ENTRY_SPLIT)) {
     const m = block.trim().match(/^\[(\d{4}-\d{2}-\d{2}T[^\]]+)\]\s*([\s\S]*)$/);
     if (!m) continue;
+    const parsedTs = Date.parse(m[1]);
+    const tsMs = Number.isFinite(parsedTs) ? parsedTs : null;
     const time = getBeijingInfo(new Date(m[1])).timeStr.slice(0, 5);
     const user = m[2].match(/^微信接收\s*\([^)]*\):\s*([\s\S]*)$/);
     const ai = m[2].match(/^AI回复(?:\([^)]*\))?:\s*([\s\S]*)$/);
     if (user) {
       const text = user[1].trim();
-      if (text) entries.push({ role: 'user', text: `${time} ${userNickname}：${text}` });
+      if (text) entries.push({ role: 'user', text: `${time} ${userNickname}：${text}`, tsMs });
     } else if (ai) {
       const text = ai[1]
         .replace(/^🔔\s*【后台任务完成通知】\s*[\r\n]*/, '')
         .replace(/^[^\n]*您交办的长任务已全部处理完成[^\n]*[\r\n]*/, '')
         .trim();
-      if (text) entries.push({ role: 'bot', text: `${time} ${botName}：${text}` });
+      if (text) entries.push({ role: 'bot', text: `${time} ${botName}：${text}`, tsMs });
     }
   }
   return entries;
 }
 
-// 按消息边界分段，每段不超过 maxChars 字；单条就超长的截掉后半
-function splitIntoChunks(entries, maxChars) {
+function loadEventTimestampsForDay(dayStr, rootDir = botRoot) {
+  const eventsPath = path.join(rootDir, 'data', 'history', `events_${dayStr}.jsonl`);
+  if (!fs.existsSync(eventsPath)) return [];
+  const timestamps = [];
+  try {
+    const raw = fs.readFileSync(eventsPath, 'utf-8');
+    for (const line of raw.split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        const ev = JSON.parse(trimmed);
+        const tsMs = typeof ev?.ts === 'number' ? ev.ts : Date.parse(String(ev?.ts || ''));
+        if (Number.isFinite(tsMs)) timestamps.push(tsMs);
+      } catch {}
+    }
+  } catch {}
+  return timestamps.sort((a, b) => a - b);
+}
+
+// 按消息边界分段，每段不超过 maxChars 字；含侧车异常时间戳的消息保留更高单条上限，每段记录起止毫秒范围
+function splitIntoChunksWithMeta(entries, maxChars, eventTimestamps = []) {
   const chunks = [];
   let cur = [];
   let size = 0;
+  let startMs = null;
+  let endMs = null;
+
+  const flush = () => {
+    if (!cur.length) return;
+    chunks.push({
+      index: chunks.length,
+      text: cur.join('\n'),
+      startMs,
+      endMs,
+      hasEvent: false,
+    });
+    cur = [];
+    size = 0;
+    startMs = null;
+    endMs = null;
+  };
+
   for (const e of entries) {
+    const nearEvent = Number.isFinite(e.tsMs) && eventTimestamps.some((ts) => Math.abs(ts - e.tsMs) <= 180_000);
+    const entryCap = nearEvent ? Math.max(maxChars - 2, 40) : maxChars - 20;
     let chars = [...e.text];
-    if (chars.length > maxChars - 20) chars = [...chars.slice(0, maxChars - 40), ...'…（这条太长，后面省略）'];
+    if (chars.length > entryCap) {
+      const keep = Math.max(1, entryCap - 20);
+      chars = [...chars.slice(0, keep), ...'…（这条太长，后面省略）'];
+    }
     if (size + chars.length + 1 > maxChars && cur.length) {
-      chunks.push(cur.join('\n'));
-      cur = [];
-      size = 0;
+      flush();
     }
     cur.push(chars.join(''));
     size += chars.length + 1;
+    if (Number.isFinite(e.tsMs)) {
+      startMs = startMs === null ? e.tsMs : Math.min(startMs, e.tsMs);
+      endMs = endMs === null ? e.tsMs : Math.max(endMs, e.tsMs);
+    }
   }
-  if (cur.length) chunks.push(cur.join('\n'));
+  flush();
+
+  for (const evTs of eventTimestamps) {
+    let matched = false;
+    for (const c of chunks) {
+      if (c.startMs !== null && c.endMs !== null && evTs >= c.startMs - 60_000 && evTs <= c.endMs + 60_000) {
+        c.hasEvent = true;
+        matched = true;
+      }
+    }
+    if (!matched && chunks.length > 0) {
+      let best = null;
+      for (const c of chunks) {
+        if (c.endMs !== null && c.endMs <= evTs) best = c;
+      }
+      if (!best) best = chunks.find((c) => c.startMs !== null && c.startMs >= evTs) || chunks[chunks.length - 1];
+      if (best) best.hasEvent = true;
+    }
+  }
+
   return chunks;
+}
+
+export function buildPrioritizedChunkOrder(chunkMetas, maxChunks = MAX_CHUNKS) {
+  const total = chunkMetas.length;
+  if (maxChunks <= 0 || total <= maxChunks) return chunkMetas.map((c, idx) => c.index ?? idx);
+
+  const earliestSlots = Math.min(total, Math.ceil(maxChunks / 2));
+  const reservedEarliest = [];
+  const reservedSet = new Set();
+  for (let i = 0; i < earliestSlots; i++) {
+    const idx = chunkMetas[i].index ?? i;
+    reservedEarliest.push(idx);
+    reservedSet.add(idx);
+  }
+
+  const priorityRest = [];
+  const normalRest = [];
+  for (let i = 0; i < total; i++) {
+    const idx = chunkMetas[i].index ?? i;
+    if (reservedSet.has(idx)) continue;
+    if (chunkMetas[i].hasEvent) priorityRest.push(idx);
+    else normalRest.push(idx);
+  }
+
+  const combined = [...reservedEarliest, ...priorityRest, ...normalRest];
+  const order = [];
+  for (let b = 0; b < combined.length; b += maxChunks) {
+    order.push(...combined.slice(b, b + maxChunks).sort((a, c) => a - c));
+  }
+  return order;
 }
 
 // 整理提示词：智能体不碰文件，只交一张改动清单（JSON），程序照着改副本、核对后合并回线上。
@@ -796,14 +911,16 @@ function runConsolidationAgent(promptText) {
   });
 }
 
-// 清理 LOG_KEEP_DAYS 天（默认一年）以前的按天日志
+// 清理 LOG_KEEP_DAYS 天（默认一年）以前的按天聊天日志与遥测侧车日志
 function cleanOldDailyLogs() {
   const historyDir = path.join(dataDir, 'history');
   try {
     if (fs.existsSync(historyDir)) {
       const cutoffMs = Date.now() - LOG_KEEP_DAYS * 86400000;
       for (const file of fs.readdirSync(historyDir)) {
-        if (file.startsWith('chat_') && file.endsWith('.log')) {
+        const isChatLog = file.startsWith('chat_') && file.endsWith('.log');
+        const isTelemetryLog = file.startsWith('events_') && file.endsWith('.jsonl');
+        if (isChatLog || isTelemetryLog) {
           const fullP = path.join(historyDir, file);
           if (fs.statSync(fullP).mtimeMs < cutoffMs) {
             fs.unlinkSync(fullP);
@@ -817,11 +934,112 @@ function cleanOldDailyLogs() {
   }
 }
 
+const TIMELINE_ITEM_START_RE = /^\s*(?:[-*+•]|\d+[.)、])\s+/;
+
+function reorderDayTimelineSection(workDir, day, timelineByChunkMap) {
+  const rel = `${TIMELINE_DIR}/${day.slice(0, 7)}.md`;
+  const abs = path.join(workDir, rel);
+  if (!fs.existsSync(abs)) return;
+  const raw = fs.readFileSync(abs, 'utf-8');
+  const lines = raw.split('\n');
+  const mdHeading = `## ${day.slice(5)}`;
+
+  let secStart = -1;
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].trim() === mdHeading) {
+      secStart = i;
+      break;
+    }
+  }
+  if (secStart < 0) return;
+
+  let secEnd = lines.length;
+  for (let i = secStart + 1; i < lines.length; i++) {
+    if (/^##\s+/.test(lines[i])) {
+      secEnd = i;
+      break;
+    }
+  }
+
+  let contentEnd = secEnd;
+  while (contentEnd > secStart + 1 && !lines[contentEnd - 1].trim()) {
+    contentEnd -= 1;
+  }
+  const existingSectionLines = lines.slice(secStart + 1, contentEnd).filter((l) => l.trim());
+  if (existingSectionLines.length <= 1) return;
+
+  const sortedChunkIds = Object.keys(timelineByChunkMap || {})
+    .map((k) => Number(k))
+    .filter((n) => Number.isInteger(n) && n >= 0)
+    .sort((a, b) => a - b);
+
+  const trackedOrdered = [];
+  for (const cid of sortedChunkIds) {
+    for (const b of timelineByChunkMap[String(cid)] || []) {
+      if (typeof b === 'string' && b.trim()) trackedOrdered.push(b);
+    }
+  }
+  if (!trackedOrdered.length) return;
+
+  const poolByNorm = new Map();
+  for (const l of existingSectionLines) {
+    const nl = normalizeLine(l);
+    if (!poolByNorm.has(nl)) poolByNorm.set(nl, []);
+    poolByNorm.get(nl).push(l);
+  }
+
+  const trackedNormSet = new Set(trackedOrdered.map((b) => normalizeLine(b)));
+  const untrackedPrefix = [];
+  for (const l of existingSectionLines) {
+    const nl = normalizeLine(l);
+    if (!trackedNormSet.has(nl)) {
+      const q = poolByNorm.get(nl);
+      if (q && q.length) untrackedPrefix.push(q.shift());
+    }
+  }
+
+  const orderedTrackedLines = [];
+  for (const b of trackedOrdered) {
+    const nl = normalizeLine(b);
+    const q = poolByNorm.get(nl);
+    if (q && q.length) orderedTrackedLines.push(q.shift());
+  }
+
+  const leftovers = [];
+  for (const q of poolByNorm.values()) {
+    while (q.length) leftovers.push(q.shift());
+  }
+
+  const rebuiltSection = [...untrackedPrefix, ...orderedTrackedLines, ...leftovers];
+  const trailingGap = lines.slice(contentEnd, secEnd);
+  const rebuilt = [
+    ...lines.slice(0, secStart + 1),
+    ...rebuiltSection,
+    ...trailingGap,
+    ...lines.slice(secEnd),
+  ];
+  const nextText = `${rebuilt.join('\n').replace(/\s+$/, '')}\n`;
+  if (nextText !== raw) {
+    fs.writeFileSync(abs, nextText, 'utf-8');
+  }
+}
+
 /**
  * 整理一段聊天：先把记忆复制一份；智能体只交改动清单，程序照清单改副本（不合规的项跳过并记下来）；
  * 改完核对（见 memory_slim.js 的 checkChanges），通过了才合并回线上，没通过或出错就丢掉副本——线上不会留下改了一半的文件。
  */
-async function consolidateChunk({ day, part, parts, chunk, userNickname, botName }) {
+async function consolidateChunk({
+  day,
+  part,
+  parts,
+  chunk,
+  chunkIdx = 0,
+  maxCompletedChunkIdx = -1,
+  entryHighWater = {},
+  timelineByChunk = {},
+  userNickname,
+  botName,
+}) {
   const work = prepareWorkCopy(botRoot);
   try {
     const files = listMemoryFiles(work.dir).filter((f) => f.kind === 'core' || f.kind === 'topic');
@@ -844,12 +1062,121 @@ async function consolidateChunk({ day, part, parts, chunk, userNickname, botName
     } catch (e) {
       return { ok: false, kind: 'error', detail: `智能体没交出能用的改动清单（${e.message}），这一段没有整理` };
     }
-    const { notes, counts } = applyChangeList(work.dir, list, { day, numbered });
+
+    const causalityNotes = [];
+    if (chunkIdx < maxCompletedChunkIdx && Array.isArray(list.replace) && list.replace.length > 0) {
+      list = {
+        ...list,
+        replace: list.replace.filter((r) => {
+          const at = numbered.index.get(r.id);
+          if (!at) return true;
+          const seg = numbered.segsByRel.get(at.rel)?.[at.i];
+          if (!seg || !Array.isArray(seg.lines)) return true;
+          const fileHw = entryHighWater?.[at.rel];
+          if (!fileHw || typeof fileHw !== 'object') return true;
+          let targetHw = -1;
+          for (const line of seg.lines) {
+            const nl = normalizeLine(line);
+            if (nl && Number.isInteger(fileHw[nl])) {
+              targetHw = Math.max(targetHw, fileHw[nl]);
+            }
+          }
+          if (targetHw > chunkIdx) {
+            causalityNotes.push(
+              `第 ${chunkIdx + 1} 段对 ${r.id}（${at.rel}）的旧时间线覆盖已跳过（该条已由第 ${targetHw + 1} 段写入更新结论）`
+            );
+            return false;
+          }
+          return true;
+        }),
+      };
+    }
+
+    const { notes: rawNotes, counts } = applyChangeList(work.dir, list, { day, numbered });
+    const notes = [...causalityNotes, ...rawNotes];
     for (const n of notes) console.warn(`[睡眠记忆固化] 清单里这一项没有采用：${n}`);
+
+    const nextTimelineByChunk = {};
+    for (const [k, arr] of Object.entries(timelineByChunk || {})) {
+      if (Array.isArray(arr) && arr.length > 0) {
+        nextTimelineByChunk[k] = [...arr];
+      }
+    }
+    if (Array.isArray(list.timeline) && list.timeline.length > 0) {
+      nextTimelineByChunk[String(chunkIdx)] = list.timeline.map((l) =>
+        TIMELINE_ITEM_START_RE.test(l) ? l : `- ${l}`
+      );
+      if (chunkIdx < maxCompletedChunkIdx) {
+        reorderDayTimelineSection(work.dir, day, nextTimelineByChunk);
+      }
+    }
+
     const check = checkChanges(work, collectChanges(work));
     for (const n of check.notes) console.warn(`[睡眠记忆固化] ${n}`);
     if (!check.ok) return { ok: false, kind: 'rejected', detail: `整理结果没通过核对，没有采用：${check.reason}` };
-    return { ok: true, counts, skipped: notes, ...applyChanges(botRoot, check.changes) };
+
+    const nextEntryHighWater = {};
+    for (const [rel, map] of Object.entries(entryHighWater || {})) {
+      if (map && typeof map === 'object') {
+        nextEntryHighWater[rel] = { ...map };
+      }
+    }
+    const recordHighWaterLine = (rel, rawLine) => {
+      const nl = normalizeLine(rawLine);
+      if (!nl || /^#/.test(String(rawLine).trim())) return;
+      if (!nextEntryHighWater[rel]) nextEntryHighWater[rel] = {};
+      const prevIdx = Number.isInteger(nextEntryHighWater[rel][nl]) ? nextEntryHighWater[rel][nl] : -1;
+      nextEntryHighWater[rel][nl] = Math.max(prevIdx, chunkIdx);
+    };
+
+    const liveNormSetByRel = new Map();
+    const getLiveNormSet = (rel) => {
+      if (liveNormSetByRel.has(rel)) return liveNormSetByRel.get(rel);
+      const abs = path.join(work.dir, rel);
+      const txt = fs.existsSync(abs) ? fs.readFileSync(abs, 'utf-8') : '';
+      const set = new Set(txt.split('\n').map(normalizeLine).filter(Boolean));
+      liveNormSetByRel.set(rel, set);
+      return set;
+    };
+
+    for (const r of list.replace || []) {
+      const at = numbered.index.get(r.id);
+      if (!at) continue;
+      const liveSet = getLiveNormSet(at.rel);
+      for (const l of String(r.text || '').split('\n')) {
+        const nl = normalizeLine(l);
+        if (nl && liveSet.has(nl)) recordHighWaterLine(at.rel, l);
+      }
+    }
+
+    for (const c of check.changes) {
+      const kind = memoryKind(c.rel);
+      if ((kind !== 'core' && kind !== 'topic') || !c.after) continue;
+      const beforeSet = new Set(String(c.before || '').split('\n').map(normalizeLine).filter(Boolean));
+      for (const l of String(c.after).split('\n')) {
+        const nl = normalizeLine(l);
+        if (nl && !beforeSet.has(nl)) {
+          recordHighWaterLine(c.rel, l);
+        }
+      }
+      for (const ins of list.insert || []) {
+        for (const l of String(ins.text || '').split('\n')) {
+          const nl = normalizeLine(l);
+          if (nl && getLiveNormSet(c.rel).has(nl)) {
+            recordHighWaterLine(c.rel, l);
+          }
+        }
+      }
+    }
+
+    return {
+      ok: true,
+      counts,
+      skipped: notes,
+      entryHighWater: nextEntryHighWater,
+      timelineByChunk: nextTimelineByChunk,
+      ...applyChanges(botRoot, check.changes),
+    };
   } finally {
     discardWorkCopy(work);
   }
@@ -886,6 +1213,25 @@ async function slimOneOverLimitFile() {
   return res;
 }
 
+async function runNightlyEvolutionStep(dayStr) {
+  try {
+    const evoRes = await runNightlyEvolution({ botRoot, day: dayStr });
+    if (evoRes.status !== 'skipped_quiet') {
+      console.log(
+        `🧬 [夜间分级复盘完成]: day=${dayStr} status=${evoRes.status} L1=${evoRes.l1_applied?.length || 0} L2=${evoRes.l2_written?.length || 0} (${evoRes.duration_ms}ms)`
+      );
+      appendLog(
+        `[夜间分级复盘] status=${evoRes.status} L1=${evoRes.l1_applied?.length || 0} L2=${evoRes.l2_written?.length || 0}`
+      );
+    }
+    return evoRes;
+  } catch (err) {
+    console.warn(`[夜间分级复盘异常]: ${err.message}`);
+    appendLog(`[夜间分级复盘异常]: ${err.message}`);
+    return null;
+  }
+}
+
 /**
  * 整理昨天（北京时间）的全部聊天：没有昨天的按天日志就跳过（不再退回去读总日志，免得旧对话被一遍遍重新整理）；
  * 聊得多就按消息边界分段，一段一段整理，每段都在副本上做、核对后合并回线上。
@@ -895,19 +1241,47 @@ async function slimOneOverLimitFile() {
  */
 export async function runNightlyConsolidation({ day, resume = null } = {}) {
   const yesterdayStr = day || getBeijingInfo(new Date(Date.now() - 86400000)).dateStr;
-  const prev = resume && resume.day === yesterdayStr ? resume : {};
-  const attempts = (prev.attempts || 0) + 1;
-  let chunksDone = prev.chunks_done || 0;
+  const diskState = resume === null ? consolidationState() : null;
+  const prev = resume && typeof resume === 'object' && resume.day === yesterdayStr
+    ? resume
+    : (diskState && diskState.day === yesterdayStr && diskState.result !== 'ok' && diskState.result !== 'skipped'
+      ? diskState
+      : {});
+  const isBatchContinuation = prev.result === 'partial';
+  const attempts = isBatchContinuation
+    ? Math.max(1, Number(prev.attempts) || 1)
+    : (Number(prev.attempts) || 0) + 1;
+  let chunkCursor = Number.isInteger(prev.chunk_cursor) ? prev.chunk_cursor : (Number(prev.chunks_done) || 0);
+  let chunksDone = chunkCursor;
   let result = 'failed';
-  let parts = prev.parts || 0;
+  let parts = Number(prev.total_chunks || prev.parts) || 0;
+  let totalChunks = parts;
+  let chunkOrder = Array.isArray(prev.chunk_order) ? prev.chunk_order : null;
+  let priorityChunks = Array.isArray(prev.priority_chunks) ? prev.priority_chunks : [];
+  let entryHighWater =
+    prev.entry_high_water && typeof prev.entry_high_water === 'object' && !Array.isArray(prev.entry_high_water)
+      ? prev.entry_high_water
+      : {};
+  let timelineByChunk =
+    prev.timeline_by_chunk && typeof prev.timeline_by_chunk === 'object' && !Array.isArray(prev.timeline_by_chunk)
+      ? prev.timeline_by_chunk
+      : {};
   let nextTry = null;
   let lastError = null;
   saveRuntimeState('memory_consolidation', {
     day: yesterdayStr, attempts, running: true, started_at: Date.now(), finished_at: null,
-    result: null, parts, chunks_done: chunksDone, next_try_at: null, last_error: null,
+    result: null, parts, total_chunks: totalChunks, chunk_cursor: chunkCursor, chunks_done: chunksDone,
+    ...(chunkOrder ? { chunk_order: chunkOrder } : {}),
+    priority_chunks: priorityChunks,
+    entry_high_water: entryHighWater,
+    timeline_by_chunk: timelineByChunk,
+    next_try_at: null, last_error: null,
   });
-  console.log(`\n🌙 [03:00 睡眠记忆固化反思启动]: 整理 ${yesterdayStr} 的聊天${attempts > 1 ? `（第 ${attempts} 次尝试，从第 ${chunksDone + 1} 段接着来）` : ''}...`);
-  appendLog(`[03:00 睡眠记忆固化启动] 开始复盘沉淀昨日记忆${attempts > 1 ? `（第 ${attempts} 次尝试）` : ''}`);
+  const resumeNote = isBatchContinuation
+    ? `（分段续跑，从游标第 ${chunkCursor + 1} 段接着来）`
+    : (attempts > 1 ? `（第 ${attempts} 次尝试，从第 ${chunksDone + 1} 段接着来）` : '');
+  console.log(`\n🌙 [03:00 睡眠记忆固化反思启动]: 整理 ${yesterdayStr} 的聊天${resumeNote}...`);
+  appendLog(`[03:00 睡眠记忆固化启动] 开始复盘沉淀昨日记忆${resumeNote}`);
 
   try {
     const logPath = path.join(dataDir, 'history', `chat_${yesterdayStr}.log`);
@@ -916,6 +1290,7 @@ export async function runNightlyConsolidation({ day, resume = null } = {}) {
       console.log(`[睡眠记忆固化跳过]: 昨天（${yesterdayStr}）没有聊天记录。`);
       appendLog(`[睡眠记忆固化跳过] 昨日没有聊天记录`);
       await slimOneOverLimitFile();
+      await runNightlyEvolutionStep(yesterdayStr);
       return;
     }
 
@@ -931,20 +1306,50 @@ export async function runNightlyConsolidation({ day, resume = null } = {}) {
       console.log(`[睡眠记忆固化跳过]: 昨日无足够对话记录 (${total} 字)。`);
       appendLog(`[睡眠记忆固化跳过] 昨日无足够对话记录`);
       await slimOneOverLimitFile();
+      await runNightlyEvolutionStep(yesterdayStr);
       return;
     }
 
-    let chunks = splitIntoChunks(entries, CHUNK_CHARS);
-    if (chunks.length > MAX_CHUNKS) {
-      console.warn(`[睡眠记忆固化]: 昨天的聊天有 ${chunks.length} 段，只整理最后 ${MAX_CHUNKS} 段。`);
-      appendLog(`[睡眠记忆固化] 昨日聊天有 ${chunks.length} 段，只整理了最后 ${MAX_CHUNKS} 段`);
-      chunks = chunks.slice(-MAX_CHUNKS);
+    const eventTimestamps = loadEventTimestampsForDay(yesterdayStr, botRoot);
+    const chunkMetas = splitIntoChunksWithMeta(entries, CHUNK_CHARS, eventTimestamps);
+    totalChunks = chunkMetas.length;
+    parts = totalChunks;
+    priorityChunks = chunkMetas.filter((c) => c.hasEvent).map((c) => c.index);
+    if (!Array.isArray(chunkOrder) || chunkOrder.length !== totalChunks) {
+      chunkOrder = buildPrioritizedChunkOrder(chunkMetas, MAX_CHUNKS);
     }
-    parts = chunks.length;
 
-    for (let i = chunksDone; i < chunks.length; i++) {
-      const where = chunks.length > 1 ? `（第 ${i + 1}/${chunks.length} 段）` : '';
-      const r = await consolidateChunk({ day: yesterdayStr, part: i + 1, parts: chunks.length, chunk: chunks[i], userNickname, botName });
+    chunkCursor = Math.min(Math.max(0, chunkCursor), totalChunks);
+    chunksDone = chunkCursor;
+    const batchEnd = Math.min(chunkCursor + MAX_CHUNKS, totalChunks);
+
+    if (totalChunks > MAX_CHUNKS) {
+      console.log(`[睡眠记忆固化]: 昨天的聊天共 ${totalChunks} 段，本批整理游标 ${chunkCursor + 1}..${batchEnd} 段（单批上限 ${MAX_CHUNKS} 段，异常关联优先段 ${priorityChunks.length} 段）。`);
+      appendLog(`[睡眠记忆固化] 昨日聊天共 ${totalChunks} 段，本批整理游标 ${chunkCursor + 1}..${batchEnd} 段`);
+    }
+
+    let maxCompletedChunkIdx = -1;
+    for (let donePos = 0; donePos < chunkCursor; donePos++) {
+      if (Number.isInteger(chunkOrder[donePos])) {
+        maxCompletedChunkIdx = Math.max(maxCompletedChunkIdx, chunkOrder[donePos]);
+      }
+    }
+
+    for (let pos = chunkCursor; pos < batchEnd; pos++) {
+      const chunkIdx = chunkOrder[pos];
+      const where = totalChunks > 1 ? `（第 ${chunkIdx + 1}/${totalChunks} 段）` : '';
+      const r = await consolidateChunk({
+        day: yesterdayStr,
+        part: chunkIdx + 1,
+        parts: totalChunks,
+        chunk: chunkMetas[chunkIdx].text,
+        chunkIdx,
+        maxCompletedChunkIdx,
+        entryHighWater,
+        timelineByChunk,
+        userNickname,
+        botName,
+      });
       if (!r.ok) {
         lastError = r.detail;
         const retry = attempts < MAX_ATTEMPTS;
@@ -959,22 +1364,57 @@ export async function runNightlyConsolidation({ day, resume = null } = {}) {
         }
         return;
       }
-      chunksDone = i + 1;
-      saveRuntimeState('memory_consolidation', { chunks_done: chunksDone, parts });
+      entryHighWater = r.entryHighWater || entryHighWater;
+      timelineByChunk = r.timelineByChunk || timelineByChunk;
+      maxCompletedChunkIdx = Math.max(maxCompletedChunkIdx, chunkIdx);
+      chunkCursor = pos + 1;
+      chunksDone = chunkCursor;
+      saveRuntimeState('memory_consolidation', {
+        chunks_done: chunksDone,
+        chunk_cursor: chunkCursor,
+        parts: totalChunks,
+        total_chunks: totalChunks,
+        chunk_order: chunkOrder,
+        priority_chunks: priorityChunks,
+        entry_high_water: entryHighWater,
+        timeline_by_chunk: timelineByChunk,
+      });
       if (r.conflicts.length) {
         raiseAlert('memory_consolidation_failed', `整理${where}时 ${r.conflicts.map((c) => c.rel).join('、')} 正好也被改了，自动合并不了，没有改它们；整理结果另存在 ${r.conflicts.map((c) => c.saved).join('、')}`);
       }
       const n = r.counts || {};
       console.log(`[睡眠记忆固化]: ${where ? where.slice(1, -1) : ''}整理完成：改 ${n.replace || 0} 条、删 ${n.delete || 0} 条、新加 ${n.insert || 0} 条、资料库 ${n.library || 0} 处、大事记 ${n.timeline || 0} 行${n.newTopics ? `、新专题 ${n.newTopics} 本` : ''}${r.skipped?.length ? `，跳过 ${r.skipped.length} 项` : ''}，写了 ${r.applied.length} 个文件`);
     }
+
+    if (chunkCursor < totalChunks) {
+      result = 'partial';
+      nextTry = null;
+      console.log(`⏭️ [睡眠记忆固化待续跑]: 已完成 ${chunksDone}/${totalChunks} 段（chunk_cursor=${chunkCursor}），下一周期继续整理剩余 ${totalChunks - chunksDone} 段。`);
+      appendLog(`[睡眠记忆固化待续跑] 已完成 ${chunksDone}/${totalChunks} 段`);
+      return;
+    }
+
     result = 'ok';
-    console.log(`🎉 [03:00 睡眠记忆固化完成]: 昨天的聊天整理完了${chunks.length > 1 ? `（分 ${chunks.length} 段）` : ''}`);
+    console.log(`🎉 [03:00 睡眠记忆固化完成]: 昨天的聊天整理完了${totalChunks > 1 ? `（共 ${totalChunks} 段）` : ''}`);
     appendLog(`[睡眠记忆固化完成] 昨天的聊天整理完了`);
     await slimOneOverLimitFile();
+    await runNightlyEvolutionStep(yesterdayStr);
   } finally {
     if (result === 'failed' && !nextTry && attempts < MAX_ATTEMPTS) nextTry = Date.now() + RETRY_AFTER_MS;
     saveRuntimeState('memory_consolidation', {
-      running: false, finished_at: Date.now(), result, parts, chunks_done: chunksDone, next_try_at: nextTry, last_error: lastError,
+      running: false,
+      finished_at: Date.now(),
+      result,
+      parts,
+      total_chunks: totalChunks,
+      chunk_cursor: chunkCursor,
+      chunks_done: chunksDone,
+      ...(chunkOrder ? { chunk_order: chunkOrder } : {}),
+      priority_chunks: priorityChunks,
+      entry_high_water: entryHighWater,
+      timeline_by_chunk: timelineByChunk,
+      next_try_at: nextTry,
+      last_error: lastError,
     });
     cleanOldDailyLogs();
   }

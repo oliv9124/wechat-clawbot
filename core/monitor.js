@@ -209,12 +209,18 @@ function notify(outgoing, key, alert, dedupeMs) {
 const ALERT_FILE = /^\d{10,}-[^/]+\.json$/;
 function realDir(root, dir) {
   try {
+    const rootStat = fs.lstatSync(root);
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return false;
     let cur = root;
     for (const part of path.relative(root, dir).split(path.sep)) {
+      if (!part) continue;
       cur = path.join(cur, part);
-      if (!fs.lstatSync(cur).isDirectory()) return false;
+      const st = fs.lstatSync(cur);
+      if (st.isSymbolicLink() || !st.isDirectory()) return false;
     }
-    return fs.realpathSync(dir).startsWith(fs.realpathSync(root) + path.sep);
+    const rootReal = fs.realpathSync(root);
+    const dirReal = fs.realpathSync(dir);
+    return dirReal === rootReal || dirReal.startsWith(rootReal + path.sep);
   } catch {
     return false;
   }
@@ -369,6 +375,55 @@ function checkCode(outgoing, cfg, bots, dedupeMs) {
   }, dedupeMs);
 }
 
+const PROPOSAL_JSON_BLOCK_RE = /```clawbot-proposal-json\s*\n([\s\S]*?)\n```/;
+
+function readProposalMeta(filePath) {
+  if (!filePath.endsWith('.md')) return null;
+  let raw;
+  try {
+    const st = fs.lstatSync(filePath);
+    if (st.isSymbolicLink() || !st.isFile() || st.size > 512 * 1024) return null;
+    raw = fs.readFileSync(filePath, 'utf-8');
+  } catch {
+    return null;
+  }
+  const m = raw.match(PROPOSAL_JSON_BLOCK_RE);
+  if (!m) return null;
+  try {
+    const parsed = JSON.parse(m[1]);
+    if (!parsed || typeof parsed !== 'object') return null;
+    if (parsed.auto_applied === undefined && /探针通过已自动应用归档/.test(raw)) {
+      parsed.auto_applied = true;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function hasSymlinkAlongPath(root, targetDir) {
+  try {
+    const rootStat = fs.lstatSync(root);
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return true;
+    let cur = root;
+    for (const part of path.relative(root, targetDir).split(path.sep)) {
+      if (!part) continue;
+      cur = path.join(cur, part);
+      let st;
+      try {
+        st = fs.lstatSync(cur);
+      } catch (err) {
+        if (err && err.code === 'ENOENT') return false;
+        return true;
+      }
+      if (st.isSymbolicLink() || !st.isDirectory()) return true;
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
+
 // 机器人发现程序问题时，把建议的改法写成补丁放进自己的 data/proposals/（规则第 7 节）：每个新补丁（或改过的补丁）通知一次。
 // 只列文件名，不发补丁内容；处理完挪进 data/proposals/ 下的子目录（比如 done/），就不再算待处理，并自动发送补丁审核上线通知。
 function checkProposals(outgoing, bots) {
@@ -377,19 +432,36 @@ function checkProposals(outgoing, bots) {
   if (!state.proposalsDone) state.proposalsDone = {};
 
   for (const bot of bots) {
+    const prefix = `${bot.name}/`;
     const dir = path.join(bot.dir, 'data', 'proposals');
-    let names;
+    if (hasSymlinkAlongPath(bot.dir, dir)) continue;
+
+    let names = [];
+    let dirExists = false;
     try {
-      names = fs.readdirSync(dir, { withFileTypes: true }).filter((d) => d.isFile() && !d.name.startsWith('.')).map((d) => d.name).sort();
+      const dirStat = fs.lstatSync(dir);
+      if (dirStat.isSymbolicLink() || !dirStat.isDirectory() || !realDir(bot.dir, dir)) continue;
+      dirExists = true;
+      names = fs.readdirSync(dir, { withFileTypes: true })
+        .filter((d) => d.isFile() && !d.isSymbolicLink() && !d.name.startsWith('.'))
+        .map((d) => d.name)
+        .sort();
     } catch (err) {
-      // 读不了（不是没有这个目录）：先留着之前的记录，免得读得到了又把旧补丁再报一遍
-      if (err.code !== 'ENOENT') for (const [k, v] of Object.entries(state.proposals)) if (k.startsWith(`${bot.name}/`)) current[k] = v;
-      continue;
+      if (err.code !== 'ENOENT') {
+        for (const [k, v] of Object.entries(state.proposals)) if (k.startsWith(prefix)) current[k] = v;
+        continue;
+      }
     }
+
     const fresh = [];
     for (const name of names) {
+      const filePath = path.join(dir, name);
       let st;
-      try { st = fs.statSync(path.join(dir, name)); } catch { continue; }
+      try { st = fs.lstatSync(filePath); } catch { continue; }
+      if (st.isSymbolicLink() || !st.isFile()) continue;
+      const meta = readProposalMeta(filePath);
+      if (meta?.kind === 'l1_probe_diagnostic') continue;
+
       const key = `${bot.name}/${name}`;
       current[key] = `${Math.round(st.mtimeMs)}:${st.size}`;
       state.pendingProposals[key] = true;
@@ -407,13 +479,40 @@ function checkProposals(outgoing, bots) {
     // 检查已审核上线移入 done/ 的补丁
     const doneDir = path.join(dir, 'done');
     let doneNames = [];
-    try {
-      doneNames = fs.readdirSync(doneDir, { withFileTypes: true }).filter((d) => d.isFile() && !d.name.startsWith('.')).map((d) => d.name).sort();
-    } catch {}
+    if (dirExists && !hasSymlinkAlongPath(bot.dir, doneDir)) {
+      try {
+        const doneStat = fs.lstatSync(doneDir);
+        if (!doneStat.isSymbolicLink() && doneStat.isDirectory() && realDir(bot.dir, doneDir)) {
+          doneNames = fs.readdirSync(doneDir, { withFileTypes: true })
+            .filter((d) => d.isFile() && !d.isSymbolicLink() && !d.name.startsWith('.'))
+            .map((d) => d.name)
+            .sort();
+        }
+      } catch {}
+    }
 
+    const doneKeySet = new Set();
     const approved = [];
     for (const name of doneNames) {
+      const doneFilePath = path.join(doneDir, name);
+      let dst;
+      try { dst = fs.lstatSync(doneFilePath); } catch { continue; }
+      if (dst.isSymbolicLink() || !dst.isFile()) continue;
+
       const key = `${bot.name}/${name}`;
+      doneKeySet.add(key);
+      const meta = readProposalMeta(doneFilePath);
+      if (meta?.kind === 'l1_probe_diagnostic') {
+        delete state.pendingProposals[key];
+        continue;
+      }
+      if (meta?.auto_applied === true || meta?.target_layer === 'shared') {
+        delete state.pendingProposals[key];
+        if (!state.proposalsDone[key]) {
+          state.proposalsDone[key] = Date.now();
+        }
+        continue;
+      }
       // 如果这个补丁之前在 pendingProposals（待审核状态），现在出现在 done/ 且未通知过上线
       if (state.pendingProposals[key] && !state.proposalsDone[key]) {
         state.proposalsDone[key] = Date.now();
@@ -421,6 +520,13 @@ function checkProposals(outgoing, bots) {
         approved.push(name);
       }
     }
+
+    for (const key of Object.keys(state.pendingProposals)) {
+      if (key.startsWith(prefix) && !current[key] && !doneKeySet.has(key)) {
+        delete state.pendingProposals[key];
+      }
+    }
+
     if (approved.length) {
       outgoing.push({
         at: Date.now(), bot: bot.name, botName: bot.display, notice: true,

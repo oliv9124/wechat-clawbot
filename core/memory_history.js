@@ -20,6 +20,7 @@
  *   node memory_history.js snapshot [实例]                  马上检查一遍、有变化就存一版
  *   node memory_history.js import-baseline <代码仓库目录>     统一管理时上线用：代码仓库里提交过的版本作起点
  */
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -39,6 +40,7 @@ const NIGHT_GRACE_MS = STABLE_MS + 3 * 60_000;
 // 早间复盘最多列几条（带编号的，其余回「记忆改动」看；不带编号的看不了全文，多列一些）；「记忆改动」最多多少字
 const DIGEST_MAX_ITEMS = 15;
 const PLAIN_MAX_ITEMS = 25;
+const BRIEF_MAX_ITEMS = 8;
 const LIST_MAX_CHARS = 2400;
 const SHOWN_VALID_MS = 7 * 86400_000;
 // 官方技能放在这些目录里：机器人装上的技能是指向这里的软链接，汇报时从这里读技能的说明（指向别处的不读）
@@ -1075,7 +1077,7 @@ function describeProfile(before, after) {
     const gone = b[k] === undefined || b[k] === null || b[k] === '';
     if (k === 'bot_name') out.push(gone ? '去掉了名字设置' : `名字改成了「${val(b[k])}」`);
     else if (k === 'user_nickname') out.push(gone ? '去掉了对你的称呼' : `改了对你的称呼：「${val(b[k])}」`);
-    else if (k === 'digest_style') out.push(`记忆复盘改成${b[k] === 'plain' ? '不带编号' : '带编号'}的样子`);
+    else if (k === 'digest_style') out.push(`记忆复盘改成${b[k] === 'brief' ? '精简简报' : b[k] === 'plain' ? '不带编号' : '带编号'}的样子`);
     else if (k === 'forbidden_persona') out.push('改了不扮演的角色设定');
     else out.push(gone ? `去掉了「${k}」设置` : `改了「${k}」设置`);
   }
@@ -1275,10 +1277,220 @@ function overLimitNotes(botRoot) {
   return notes;
 }
 
+const DIAG_PROPOSAL_JSON_RE = /```clawbot-proposal-json\s*\n([\s\S]*?)\n```/;
+
+function readRawBotConfig(botRoot) {
+  const cfgPath = path.join(botRoot, 'config.json');
+  if (!insideBot(botRoot, cfgPath)) return {};
+  try {
+    return JSON.parse(readBotFile(botRoot, cfgPath).toString('utf-8')) || {};
+  } catch {
+    return {};
+  }
+}
+
+function isOwnerOrAdminBot(botRoot, botName, owner) {
+  const rawCfg = readRawBotConfig(botRoot);
+  const mergedCfg = { ...loadBotSettings(botRoot), ...rawCfg };
+  if (mergedCfg.is_owner === true || mergedCfg.role === 'admin' || mergedCfg.role === 'owner') {
+    return true;
+  }
+  if (mergedCfg.role === 'user') {
+    return false;
+  }
+  if (owner && botName === owner) return true;
+  return Boolean(!owner && settings.only === botName);
+}
+
+function normalizeDiagNotifiedMap(existingVal) {
+  if (!existingVal) return {};
+  if (typeof existingVal === 'string') {
+    const out = {};
+    for (const part of existingVal.split('|').filter(Boolean)) {
+      const idx = part.indexOf(':');
+      if (idx > 0) out[part.slice(0, idx)] = part;
+    }
+    return out;
+  }
+  if (typeof existingVal === 'object' && !Array.isArray(existingVal)) {
+    return { ...existingVal };
+  }
+  return {};
+}
+
+function scanBlockedDiagnostics(botRoot) {
+  const dir = path.join(botRoot, 'data', 'proposals');
+  if (!insideBot(botRoot, dir)) return [];
+  let entries;
+  try {
+    const st = fs.lstatSync(dir);
+    if (st.isSymbolicLink() || !st.isDirectory()) return [];
+    entries = fs.readdirSync(dir, { withFileTypes: true })
+      .filter((d) => d.isFile() && !d.isSymbolicLink() && !d.name.startsWith('.') && d.name.endsWith('.md'))
+      .map((d) => d.name)
+      .sort();
+  } catch {
+    return [];
+  }
+
+  const matched = [];
+  for (const name of entries) {
+    const full = path.join(dir, name);
+    if (!insideBot(botRoot, full)) continue;
+    let st;
+    try {
+      st = fs.lstatSync(full);
+      if (st.isSymbolicLink() || !st.isFile() || st.size > 512 * 1024) continue;
+    } catch {
+      continue;
+    }
+    let raw;
+    try {
+      raw = readBotFile(botRoot, full).toString('utf-8');
+    } catch {
+      continue;
+    }
+    const m = raw.match(DIAG_PROPOSAL_JSON_RE);
+    if (!m) continue;
+    try {
+      const meta = JSON.parse(m[1]);
+      if (meta?.kind === 'l1_probe_diagnostic') {
+        matched.push({
+          fileName: name,
+          sig: `${name}:${Math.round(st.mtimeMs)}`,
+          retried: meta?.probe?.retried === true,
+        });
+      }
+    } catch {}
+  }
+  return matched;
+}
+
+function getUnnotifiedDiagnostics(botRoot, existingNotifiedVal) {
+  const notifiedMap = normalizeDiagNotifiedMap(existingNotifiedVal);
+  const all = scanBlockedDiagnostics(botRoot);
+  const fresh = all.filter((item) => notifiedMap[item.fileName] !== item.sig);
+  if (!fresh.length) return { count: 0, retryPhrase: '', nextMap: null };
+  const nextMap = { ...notifiedMap };
+  for (const item of fresh) {
+    nextMap[item.fileName] = item.sig;
+  }
+  const keys = Object.keys(nextMap);
+  if (keys.length > 64) {
+    for (const k of keys.slice(0, keys.length - 64)) delete nextMap[k];
+  }
+  const retryPhrase = fresh.every((x) => x.retried) ? '连考 2 次未过' : '未通过回归质检';
+  return { count: fresh.length, retryPhrase, nextMap };
+}
+
 // 存进 review.json 的清单只留定位用的字段，不存内容
 const storedItem = ({ n, bot, rel, from, to, hunk, op, label, botName, kind, files, section }) => ({ n, bot, rel, from, to, hunk, op, label, botName, kind, files, section });
 // 整个文件退回改之前（设置、资料库，还有 11-18 以前清单里的大事记）；其余逐行撤（以前的清单按段反向打补丁）
 const fileLevel = (it) => it.kind === 'setting' || it.kind === 'file';
+
+// 三秒重点简报（digest_style: 'brief'）的分级：
+// 1 = 规矩/技能/专题路由/定时任务/人设设置；2 = MEMORY.md 核心档案或带 📌 的强约束；3 = scripts/ 小工具；0 = 日常专题笔记/资料库/大事记/归档整理
+function highSignalTier(it) {
+  if (it.section === 'setting') {
+    return /^scripts\//.test(it.rel || '') ? 3 : 1;
+  }
+  if (it.rel === 'MEMORY.md') return 2;
+  const combined = `${it.text || ''}\n${it.newText || ''}\n${it.oldText || ''}`;
+  if (combined.includes('📌')) return 2;
+  return 0;
+}
+
+function prepareBriefDigest(items, { maxHigh = BRIEF_MAX_ITEMS } = {}) {
+  const high = [];
+  const routine = [];
+  for (let idx = 0; idx < items.length; idx++) {
+    const it = items[idx];
+    const tier = highSignalTier(it);
+    if (tier > 0) high.push({ it, tier, idx });
+    else routine.push(it);
+  }
+  high.sort((a, b) => a.tier - b.tier || a.idx - b.idx);
+  const picked = high.slice(0, maxHigh);
+  const overflowHigh = high.slice(maxHigh).map((x) => x.it);
+  // 屏幕按「新本事与规矩」→「核心档案」两组顺序列出，重排后统一从 1 开始编号，保证「撤销 N」与肉眼看到的编号严格一一对应
+  const shownSetting = picked.filter((x) => x.it.section === 'setting').map((x) => x.it);
+  const shownCore = picked.filter((x) => x.it.section !== 'setting').map((x) => x.it);
+  const orderedRaw = [...shownSetting, ...shownCore, ...overflowHigh, ...routine];
+  const orderedItems = orderedRaw.map((it, i) => ({ ...it, n: i + 1 }));
+  const shownCount = shownSetting.length + shownCore.length;
+  const shownSettingNumbered = orderedItems.slice(0, shownSetting.length);
+  const shownCoreNumbered = orderedItems.slice(shownSetting.length, shownCount);
+  return {
+    orderedItems,
+    shownHigh: orderedItems.slice(0, shownCount),
+    shownSetting: shownSettingNumbered,
+    shownCore: shownCoreNumbered,
+    overflowHighCount: overflowHigh.length,
+    routineCount: routine.length,
+    foldedCount: overflowHigh.length + routine.length,
+  };
+}
+
+function briefDigestText(brief, since, notes = [], { whose = '', targetName = '', isShowCommand = false } = {}) {
+  const fullCmd = targetName ? `${targetName}全部改动` : '全部改动';
+  const totalCount = brief.orderedItems.length;
+  const yesterday = isYesterday(since);
+
+  if (brief.shownHigh.length === 0) {
+    const lines = isShowCommand
+      ? [
+          `📝 ${whose}记忆简报（${since ? `${sinceText(since)} 以来，` : ''}规矩与核心档案无变动）`,
+          `📚 共静默归档了 ${brief.foldedCount} 条日常资料与专题记录。`,
+        ]
+      : [
+          `📝 ${whose}${yesterday ? '昨夜' : '近期'}静默归档了 ${brief.foldedCount} 条日常资料与专题记录（规矩、技能与核心档案无变动）。`,
+        ];
+    lines.push(...notes);
+    lines.push(`想看明细可发「${fullCmd}」。`);
+    return lines.join('\n');
+  }
+
+  const header = isShowCommand
+    ? `📝 ${whose}记忆简报（${since ? `${sinceText(since)} 以来，` : ''}重点 ${brief.shownHigh.length} 项 / 共 ${totalCount} 条）`
+    : yesterday
+      ? `🌅 ${whose}昨夜进化与记忆简报（${sinceText(since).slice(0, 5)}）`
+      : since
+        ? `🌅 ${whose}进化与记忆简报（${sinceText(since)} 以来）`
+        : `🌅 ${whose}进化与记忆简报`;
+
+  const lines = [header];
+  const renderItem = (it) => {
+    const row = [`${it.n}. ${describe(it, { full: isShowCommand })}`];
+    if (isShowCommand && it.section === 'setting' && it.desc) row.push(`   （${it.desc}）`);
+    return row.join('\n');
+  };
+
+  if (brief.shownSetting.length) {
+    lines.push('🧠 新本事与规矩');
+    for (const it of brief.shownSetting) lines.push(renderItem(it));
+  }
+  if (brief.shownCore.length) {
+    lines.push('📌 核心档案');
+    for (const it of brief.shownCore) lines.push(renderItem(it));
+  }
+  if (brief.foldedCount > 0) {
+    const foldedDesc =
+      brief.overflowHighCount > 0 && brief.routineCount > 0
+        ? `其余 ${brief.foldedCount} 条改动（含日常资料归档与工具整理）已折叠。`
+        : brief.overflowHighCount > 0
+          ? `其余 ${brief.foldedCount} 条工具或档案微调已折叠。`
+          : `其余 ${brief.foldedCount} 条日常资料与专题记录已静默归档。`;
+    lines.push(`📚 ${foldedDesc}`);
+  }
+  lines.push(...notes);
+  const undoExample = brief.shownHigh.length > 1 ? '回「撤销 编号」撤回' : '回「撤销 1」撤回';
+  lines.push(
+    brief.foldedCount > 0
+      ? `${undoExample}；发「${fullCmd}」展开全部 ${totalCount} 条明细。`
+      : `${undoExample}。`
+  );
+  return lines.join('\n');
+}
 
 /**
  * 早间的记忆复盘：按分类列，带编号的可以「撤销 N」；不带编号的（digest_style: plain）用 • 列，记错了直接跟机器人说。
@@ -1301,8 +1513,8 @@ function digestText(items, since, notes = [], { numbered = true, botName = '' } 
 }
 
 // 「撤销 N」按谁最近看到的那份清单：shown_by[谁]；shown 是旧的写法（主人模式、独立模式），一起留着
-function setShown(state, viewer, items) {
-  const entry = { at: Date.now(), items };
+function setShown(state, viewer, items, at = Date.now()) {
+  const entry = { at, items };
   state.shown_by = { ...state.shown_by, [viewer]: entry };
   if (viewer === ownerBotName() || viewer === settings.only) state.shown = entry;
 }
@@ -1325,17 +1537,71 @@ export function buildDigest({ botsDir = DEFAULT_BOTS_DIR, bot }) {
     const state = loadReview();
     if (initReported(botsDir, state)) saveReview(state);
     const { items, range } = botItems(botRoot, state.reported?.[bot]);
-    if (!items.length) return null;
+    const isAdmin = isOwnerOrAdminBot(botRoot, bot, ownerBotName());
+    const style = loadBotSettings(botRoot).digest_style || (isAdmin ? 'numbered' : 'plain');
+    const freshDiag =
+      style !== 'plain' && isAdmin
+        ? getUnnotifiedDiagnostics(botRoot, state.diag_notified?.[bot])
+        : { count: 0, retryPhrase: '', nextMap: null };
+    const diagNotes =
+      freshDiag.count > 0
+        ? [`⚠️ 自进化有 ${freshDiag.count} 项候选补丁${freshDiag.retryPhrase}已自动拦截（线上未改动），发「提案」可看卡在哪。`]
+        : [];
+    if (!items.length) {
+      if (!diagNotes.length) return null;
+      return {
+        bot,
+        text: diagNotes.join('\n'),
+        items: [],
+        range,
+        has_memory_items: false,
+        diag_notified_map: freshDiag.nextMap,
+      };
+    }
     const since = state.reported_at?.[bot] || commitTime(repoDir(bot), range.from);
-    return { bot, text: digestText(items, since, overLimitNotes(botRoot)), items: items.map(storedItem), range };
+    const allNotes = [...overLimitNotes(botRoot), ...diagNotes];
+    if (style === 'brief') {
+      const brief = prepareBriefDigest(items);
+      return {
+        bot,
+        text: briefDigestText(brief, since, allNotes),
+        items: brief.shownHigh.map(storedItem),
+        range,
+        has_memory_items: true,
+        ...(freshDiag.nextMap ? { diag_notified_map: freshDiag.nextMap } : {}),
+      };
+    }
+    return {
+      bot,
+      text: digestText(items, since, allNotes),
+      items: items.map(storedItem),
+      range,
+      has_memory_items: true,
+      ...(freshDiag.nextMap ? { diag_notified_map: freshDiag.nextMap } : {}),
+    };
   });
 }
 
 export function markDigestDelivered(digest) {
   withLock(() => {
     const state = loadReview();
-    recordDelivered(state, digest.bot, digest.range, Date.now());
-    setShown(state, digest.bot, digest.items);
+    const hasCommits =
+      digest.has_memory_items !== false &&
+      digest.range &&
+      digest.range.from !== digest.range.to;
+    if (hasCommits) {
+      recordDelivered(state, digest.bot, digest.range, Date.now());
+      if (Array.isArray(digest.items)) {
+        setShown(state, digest.bot, digest.items);
+      }
+    }
+    if (digest.diag_notified_map) {
+      const prev = normalizeDiagNotifiedMap(state.diag_notified?.[digest.bot]);
+      state.diag_notified = {
+        ...state.diag_notified,
+        [digest.bot]: { ...prev, ...digest.diag_notified_map },
+      };
+    }
     saveReview(state);
   });
 }
@@ -1344,7 +1610,7 @@ export function markDigestDelivered(digest) {
  * 「记忆改动」「X记忆改动」：一个实例从最近一份早间汇报的起点到现在的全部改动（含汇报之后新的改动），
  * 按分类列、带编号，接着回「撤销 N」就按这份的编号撤。
  */
-export function showChanges({ botsDir = DEFAULT_BOTS_DIR, bot, viewer = null }) {
+export function showChanges({ botsDir = DEFAULT_BOTS_DIR, bot, viewer = null, full = false }) {
   return withLock(() => {
     snapshotAllUnlocked(botsDir, { force: true });
     const botRoot = findBot(botsDir, bot);
@@ -1353,14 +1619,32 @@ export function showChanges({ botsDir = DEFAULT_BOTS_DIR, bot, viewer = null }) 
     const who = viewer || settings.only || ownerBotName() || bot;
     const last = state.last_digest?.[bot];
     const { items, range } = botItems(botRoot, last?.from || state.reported?.[bot]);
-    setShown(state, who, items.map(storedItem));
-    // 管理员看过别的机器人的改动，早间汇报就不再提醒"它有几处设置变动"
     if (who !== bot) state.pointed = { ...state.pointed, [bot]: range.to };
-    saveReview(state);
     const whose = bot === who ? '' : `${displayName(botRoot)}的`;
-    if (!items.length) return `最近一份复盘以来，${whose}记忆没有变化（或者改动都已经撤销了）。`;
-    // 从哪一版列起，就写那一版的时间（以前写的是早间汇报发出的时间，可清单里还有发之前的改动）
+    if (!items.length) {
+      setShown(state, who, []);
+      saveReview(state);
+      return `最近一份复盘以来，${whose}记忆没有变化（或者改动都已经撤销了）。`;
+    }
     const since = last?.from ? commitTime(repoDir(bot), last.from) : state.reported_at?.[bot] || commitTime(repoDir(bot), range.from);
+    const targetStyle = loadBotSettings(botRoot).digest_style;
+    let viewerStyle = targetStyle;
+    if (who !== bot) {
+      try { viewerStyle = loadBotSettings(findBot(botsDir, who)).digest_style || targetStyle; } catch {}
+    }
+    const useBrief = !full && (targetStyle === 'brief' || viewerStyle === 'brief');
+    if (useBrief) {
+      const brief = prepareBriefDigest(items);
+      setShown(state, who, brief.shownHigh.map(storedItem));
+      saveReview(state);
+      return briefDigestText(brief, since, overLimitNotes(botRoot), {
+        whose,
+        targetName: bot === who ? '' : displayName(botRoot),
+        isShowCommand: true,
+      });
+    }
+    setShown(state, who, items.map(storedItem));
+    saveReview(state);
     const out = [`📝 ${whose}记忆改动（${since ? `${sinceText(since)} 以来，` : ''}共 ${items.length} 条）`];
     // 和早间复盘一样按分类列，写得全一些（搬走的是哪几条、资料里加了什么）；太长就不写细节，还长就列到放得下为止
     const size = (rows) => rows.reduce((n, r) => n + charLen(r.text) + 1, 0);
@@ -1388,16 +1672,39 @@ export function showChanges({ botsDir = DEFAULT_BOTS_DIR, bot, viewer = null }) 
 const pendingFile = (botRoot) => path.join(botRoot, 'data', 'state', 'memory_digest.json');
 const ackFile = (botRoot) => path.join(botRoot, 'data', 'state', 'memory_digest_ack.json');
 
+function safeChown(targetPath, uid, gid) {
+  try {
+    fs.chownSync(targetPath, uid, gid);
+  } catch (err) {
+    if (err.code !== 'EPERM') throw err;
+  }
+}
+
 // 写进实例自己的目录：先写临时文件、改成那个目录的属主，再改名，对方永远读不到写了一半的内容；路径经过软链接就不写
 export function writeJsonForBot(botRoot, file, data) {
   if (!insideBot(botRoot, file)) throw new Error(`${path.relative(botRoot, file)} 的路径经过软链接，不写`);
-  const dir = path.dirname(file);
-  fs.mkdirSync(dir, { recursive: true });
-  const st = fs.statSync(dir);
-  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+  const resolvedRoot = path.resolve(botRoot);
+  const targetFile = path.resolve(file);
+  let ownerStat;
+  try {
+    ownerStat = fs.statSync(path.join(resolvedRoot, 'data'));
+  } catch {
+    ownerStat = fs.statSync(resolvedRoot);
+  }
+  const dir = path.dirname(targetFile);
+  const missingDirs = [];
+  for (let d = dir; d !== resolvedRoot && d !== path.dirname(d) && !fs.existsSync(d); d = path.dirname(d)) {
+    missingDirs.unshift(d);
+  }
+  for (const d of missingDirs) {
+    fs.mkdirSync(d, { recursive: true });
+    safeChown(d, ownerStat.uid, ownerStat.gid);
+  }
+  if (!insideBot(botRoot, file)) throw new Error(`${path.relative(botRoot, file)} 的路径经过软链接，不写`);
+  const tmp = `${targetFile}.${process.pid}.${Date.now()}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(data, null, 2), { mode: 0o600 });
-  fs.chownSync(tmp, st.uid, st.gid);
-  fs.renameSync(tmp, file);
+  safeChown(tmp, ownerStat.uid, ownerStat.gid);
+  fs.renameSync(tmp, targetFile);
 }
 
 /**
@@ -1413,24 +1720,50 @@ export function syncBotDigests({ botsDir = DEFAULT_BOTS_DIR, includeOwner = fals
     for (const botRoot of bots) {
       const bot = path.basename(botRoot);
       if (bot === owner && !includeOwner) continue;
+      const file = pendingFile(botRoot);
+      const current = readJson(file);
       const pending = state.pending?.[bot] || {};
       const ack = readJson(ackFile(botRoot));
       if (ack?.id && pending[ack.id] && state.acked?.[bot] !== ack.id) {
         const p = pending[ack.id];
-        recordDelivered(state, bot, p, Number(ack.delivered_at) || Date.now());
-        if (p.items) setShown(state, bot, p.items);
+        const ackAt = Number(ack.delivered_at) || 0;
+        const deliveredAt = ackAt || Date.now();
+        if (p.from !== p.to) {
+          recordDelivered(state, bot, p, deliveredAt);
+          if (Array.isArray(p.items)) {
+            const currentShownAt = Number(shownFor(state, bot)?.at) || 0;
+            const pendingWrittenAt = Number(p.at) || (current?.id === ack.id ? Number(current.at) || 0 : 0);
+            const isStaleAck = ackAt > 0
+              ? currentShownAt > ackAt
+              : (pendingWrittenAt > 0 && currentShownAt > pendingWrittenAt);
+            if (!isStaleAck) {
+              setShown(state, bot, p.items, deliveredAt);
+            }
+          }
+        }
         if (p.pointed) state.pointed = { ...state.pointed, ...p.pointed };
+        if (p.diag_notified) {
+          const nextDiagNotified = { ...(state.diag_notified || {}) };
+          for (const [bKey, bMap] of Object.entries(p.diag_notified)) {
+            nextDiagNotified[bKey] = {
+              ...normalizeDiagNotifiedMap(nextDiagNotified[bKey]),
+              ...normalizeDiagNotifiedMap(bMap),
+            };
+          }
+          state.diag_notified = nextDiagNotified;
+        }
         state.acked = { ...state.acked, [bot]: ack.id };
         state.pending = { ...state.pending, [bot]: {} };
         dirty = true;
       }
-      const numbered = (loadBotSettings(botRoot).digest_style || (bot === owner ? 'numbered' : 'plain')) !== 'plain';
-      const file = pendingFile(botRoot);
+      const isAdmin = isOwnerOrAdminBot(botRoot, bot, owner);
+      const style = loadBotSettings(botRoot).digest_style || (isAdmin ? 'numbered' : 'plain');
+      const numbered = style !== 'plain';
       const repo = ensureRepo(bot);
       const to = head(repo);
       const from = state.reported[bot];
       // 管理员的汇报：别的机器人从上次提醒（或管理员上次看过）以来有几处设置变动
-      const pointers = numbered && bot === owner
+      const pointers = numbered && isAdmin
         ? bots.filter((b) => b !== botRoot).map((b) => {
           const other = path.basename(b);
           const otherRepo = ensureRepo(other);
@@ -1440,24 +1773,66 @@ export function syncBotDigests({ botsDir = DEFAULT_BOTS_DIR, includeOwner = fals
           return { bot: other, name: displayName(b), n, to: otherTo };
         }).filter((p) => p.n > 0)
         : [];
-      const current = readJson(file);
-      // id 开头是复盘样子的版本：样子改了就换一个（r2：11-18 换成大白话的复盘；r3：11-19 结尾加"想看全部"），
+      const diagLines = [];
+      const diagMap = {};
+      if (numbered && isAdmin) {
+        const selfFresh = getUnnotifiedDiagnostics(botRoot, state.diag_notified?.[bot]);
+        if (selfFresh.count > 0) {
+          diagLines.push(`⚠️ 自进化有 ${selfFresh.count} 项候选补丁${selfFresh.retryPhrase}已自动拦截（线上未改动），发「提案」可看卡在哪。`);
+          diagMap[bot] = selfFresh.nextMap;
+        }
+        for (const otherRoot of bots) {
+          if (otherRoot === botRoot) continue;
+          const otherName = path.basename(otherRoot);
+          if (isOwnerOrAdminBot(otherRoot, otherName, owner)) continue;
+          const otherFresh = getUnnotifiedDiagnostics(otherRoot, state.diag_notified?.[otherName]);
+          if (otherFresh.count > 0) {
+            const otherLabel = displayName(otherRoot);
+            diagLines.push(`⚠️ ${otherLabel}有 ${otherFresh.count} 项自进化候选补丁${otherFresh.retryPhrase}已自动拦截，发「${otherLabel}提案」可查看。`);
+            diagMap[otherName] = otherFresh.nextMap;
+          }
+        }
+      }
+      const diagTag = Object.keys(diagMap).length > 0
+        ? `-d${crypto.createHash('sha1').update(JSON.stringify(diagMap)).digest('hex').slice(0, 8)}`
+        : '';
+      // id 开头是复盘样子的版本：样子改了就换一个（r2：11-18 换成大白话的复盘；r3：11-19 结尾加"想看全部"；r4b：三秒重点简报），
       // 升级前写好、还没发的那份马上按新样子重写
-      const id = `r3-${from.slice(0, 10)}-${to.slice(0, 10)}${pointers.map((p) => `-${p.bot}${p.to.slice(0, 6)}`).join('')}`;
+      const styleTag = style === 'brief' ? 'r4b' : 'r3';
+      const id = `${styleTag}-${from.slice(0, 10)}-${to.slice(0, 10)}${pointers.map((p) => `-${p.bot}${p.to.slice(0, 6)}`).join('')}${diagTag}`;
       if (current?.id === id) continue;
       const { items } = from === to ? { items: [] } : botItems(botRoot, from);
-      if (!items.length && !pointers.length) {
+      if (!items.length && !pointers.length && !diagLines.length) {
         if (current) fs.rmSync(file, { force: true });
         continue;
       }
       const since = state.reported_at?.[bot] || commitTime(repo, from);
       const pointerLines = pointers.map((p) => `⚙️ ${p.name}有 ${p.n} 处新本事或设置变化，回「${p.name}改动」看。`);
-      const text = items.length
-        ? digestText(items, since, [...overLimitNotes(botRoot), ...pointerLines], { numbered, botName: displayName(botRoot) })
-        : pointerLines.join('\n');
-      writeJsonForBot(botRoot, file, { id, at: Date.now(), count: items.length, text });
+      const extraLines = [...pointerLines, ...diagLines];
+      let text;
+      let storedList = null;
+      if (!items.length) {
+        text = extraLines.join('\n');
+        storedList = null;
+      } else if (style === 'brief') {
+        const brief = prepareBriefDigest(items);
+        text = briefDigestText(brief, since, [...overLimitNotes(botRoot), ...extraLines]);
+        storedList = brief.shownHigh.map(storedItem);
+      } else {
+        text = digestText(items, since, [...overLimitNotes(botRoot), ...extraLines], { numbered, botName: displayName(botRoot) });
+        storedList = numbered ? items.map(storedItem) : null;
+      }
+      const pendingAt = Date.now();
+      writeJsonForBot(botRoot, file, { id, at: pendingAt, count: items.length, text });
       // 只留最近几份的范围：回执可能对应稍早写的那一份
-      const entry = { from, to, ...(numbered ? { items: items.map(storedItem) } : {}), ...(pointers.length ? { pointed: Object.fromEntries(pointers.map((p) => [p.bot, p.to])) } : {}) };
+      const entry = {
+        from,
+        to,
+        at: pendingAt,
+        ...(storedList ? { items: storedList } : {}),
+        ...(pointers.length ? { pointed: Object.fromEntries(pointers.map((p) => [p.bot, p.to])) } : {}),
+        ...(Object.keys(diagMap).length ? { diag_notified: diagMap } : {}),
+      };
       const ids = Object.entries({ ...(state.pending?.[bot] || {}), [id]: entry }).slice(-5);
       state.pending = { ...state.pending, [bot]: Object.fromEntries(ids) };
       dirty = true;
@@ -1840,7 +2215,18 @@ export function undoItems(selection, { botsDir = DEFAULT_BOTS_DIR, viewer = null
     if (failed.length) parts.push(`第 ${failed.map((d) => d.n).sort((a, b) => a - b).join('、')} 条没有撤销：那段内容后来又改过，自动撤销可能改错。回「记忆改动」看最新的清单再撤。`);
     if (already.length) parts.push(`第 ${already.join('、')} 条之前已经撤销过了。`);
     if (missing.length) parts.push(`清单里没有第 ${missing.join('、')} 条（这份清单一共 ${shown.items.length} 条）。`);
-    if (!parts.length) parts.push('这份清单里的改动都已经撤销过了。');
+    if (!parts.length) {
+      const onlySettingsInBrief =
+        selection === 'all' &&
+        scope === 'memory' &&
+        shown.items.some((i) => !i.undone && i.kind === 'setting') &&
+        !shown.items.some((i) => i.kind !== 'setting');
+      parts.push(
+        onlySettingsInBrief
+          ? '这份简报里展示的都是新本事与规矩改动（日常记忆已静默折叠）；要连设置一起撤回请发「撤销 全部」，要看日常记忆明细请先发「全部改动」。'
+          : '这份清单里的改动都已经撤销过了。'
+      );
+    }
     return parts.join('\n');
   });
 }
@@ -1853,9 +2239,19 @@ export function undoItems(selection, { botsDir = DEFAULT_BOTS_DIR, viewer = null
  */
 export function parseMemoryCommand(text) {
   const t = String(text || '').trim().replace(/[０-９]/g, (d) => String.fromCharCode(d.charCodeAt(0) - 0xfee0));
+  // 「全部改动」「详细改动」「记忆改动 全部」看全量明细；带机器人名字的看对应机器人的全量明细（须先于通用 <名字>改动 匹配）
+  if (/^(?:(?:全部|详细|完整)的?(?:记忆)?(?:改动|变动)|(?:记忆)?(?:改动|变动)\s*(?:全部|详细|完整))$/.test(t)) {
+    return { type: 'show', full: true };
+  }
+  let m = t.match(/^(.{1,12}?)的?(?:全部|详细|完整)(?:记忆)?(?:改动|变动)$/);
+  if (m) return { type: 'show', name: m[1].trim(), full: true };
+  m = t.match(/^(?:全部|详细|完整)(?:记忆)?(?:改动|变动)\s+(.{1,12})$/);
+  if (m) return { type: 'show', name: m[1].trim(), full: true };
+  m = t.match(/^(?:记忆)?(?:改动|变动)\s+(.{1,12}?)\s+(?:全部|详细|完整)$/);
+  if (m) return { type: 'show', name: m[1].trim(), full: true };
   // 「记忆改动」「改动」看自己的；「X记忆改动」「X改动」「X的改动」「记忆改动 X」「改动 X」看机器人 X 的
   if (/^(?:记忆)?(?:改动|变动)$/.test(t)) return { type: 'show' };
-  let m = t.match(/^(.{1,12}?)的?(?:记忆)?(?:改动|变动)$/);
+  m = t.match(/^(.{1,12}?)的?(?:记忆)?(?:改动|变动)$/);
   if (m) return { type: 'show', name: m[1] };
   m = t.match(/^(?:记忆)?(?:改动|变动)\s+(.{1,12})$/);
   if (m) return { type: 'show', name: m[1].trim() };

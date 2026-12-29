@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -14,6 +15,9 @@ import {
 
 export const FULL_REPLIES_ON_NEW_SESSION = 2;
 export const FULL_REPLY_MAX_CHARS = 2000;
+export const RULE_MAX_CHARS = 1200;
+export const MAX_RULES_FILES = 12;
+export const TOTAL_RULES_MAX_CHARS = 6000;
 
 const TIME_QUESTION = /上上?个?月|上上?周|上个?星期|上次|那天|那次|当时|前几天|前阵子|前段时间|去年|几号|哪天|哪一天|什么时候|多久以前|(?:之前|以前)(?:说|聊|讲|定|提|问|做)|\d{1,2}\s*月\s*\d{1,2}\s*[日号]|\d{1,2}\s*月份/;
 
@@ -148,11 +152,43 @@ export function getRecentChatContext(maxRounds = 5, { fullReplies = 0, botRoot =
   return '';
 }
 
+function escapeRegExp(str) {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 export function matchesKeyword(text, keyword) {
   const k = String(keyword).toLowerCase();
   if (!k) return false;
-  if (/^[a-z0-9]+$/.test(k)) return new RegExp(`(^|[^a-z])${k}($|[^a-z])`).test(text);
+  if (/^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$/.test(k)) {
+    return new RegExp(`(^|[^a-z0-9_])${escapeRegExp(k)}($|[^a-z0-9_])`).test(text);
+  }
   return text.includes(k);
+}
+
+export function isSafeBotSubpath(botRoot, targetPath, { expectDir = false } = {}) {
+  try {
+    const resolvedRoot = path.resolve(botRoot);
+    const rootSt = fs.lstatSync(resolvedRoot);
+    if (rootSt.isSymbolicLink() || !rootSt.isDirectory()) return false;
+    const resolvedTarget = path.resolve(targetPath);
+    const rel = path.relative(resolvedRoot, resolvedTarget);
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return false;
+    let cur = resolvedRoot;
+    const parts = rel.split(path.sep).filter(Boolean);
+    for (let i = 0; i < parts.length; i++) {
+      if (parts[i] === '.' || parts[i] === '..') return false;
+      cur = path.join(cur, parts[i]);
+      const st = fs.lstatSync(cur);
+      if (st.isSymbolicLink()) return false;
+      if (i < parts.length - 1 && !st.isDirectory()) return false;
+      if (i === parts.length - 1) {
+        return expectDir ? st.isDirectory() : st.isFile();
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
 }
 
 export function recentUserTexts(count, currentText, botRoot = process.cwd()) {
@@ -166,18 +202,186 @@ export function recentUserTexts(count, currentText, botRoot = process.cwd()) {
   return users.slice(-count);
 }
 
+const AUTO_TOPIC_STOPWORDS = new Set([
+  'http', 'https', 'json', 'jsonl', 'yaml', 'toml', 'html', 'bash', 'node', 'python', 'python3',
+  'true', 'false', 'null', 'none', 'todo', 'readme', 'skill', 'memory', 'data', 'library', 'topics',
+  'core', 'guide', 'archive', 'summary', 'version', 'updates', 'first', 'principles', 'full', 'case',
+  'content', 'master', 'persona', 'profile', 'profiles', 'note', 'notes', 'plan', 'list', 'info', 'status',
+  '核心', '总结', '概览', '指南', '配置', '记录', '架构', '方案', '日常', '其他', '注意', '事项', '注意事项',
+  '使用', '说明', '使用说明', '原则', '基本原则', '规范', '问题', '常见', '常见问题', '基本', '当前', '最新',
+  '最新进展', '核心结论', '历史', '分卷', '专题', '资料库', '实战', '实战经验', '版本', '经验', '技巧',
+  '方法', '流程', '步骤', '详情', '对比', '分析', '评测', '笔记', '清单', '汇总', '目录', '简介', '背景',
+  '附录', '参考', '示例', '模板', '草稿', '文件', '提醒', '分钟', '小时', '秒钟', '排障', '心得', '教程',
+  '手册', '档案', '合集', '资料',
+]);
+
+const GENERIC_CJK_SUFFIX_RE = /(?:注意事项|常见问题|使用说明|实战经验|排障|评测|记录|笔记|总结|指南|方案|分析|对比|配置|说明|教程|合集|档案|手册|资料|心得)$/;
+const MEASURE_TOKEN_RE = /^\d+\s*(?:分钟|小时|秒钟?|天|周|个月|年|次|条|个|字|页|步|版|点|号|月|日)$/;
+const autoTopicTermsCache = new Map();
+
+function fastTextHash(str) {
+  const s = String(str || '');
+  let h1 = 0xdeadbeef ^ s.length;
+  let h2 = 0x41c6ce57 ^ s.length;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return `${(h2 >>> 0).toString(16)}_${(h1 >>> 0).toString(16)}`;
+}
+
+export function scoreTopicHit({ now = 0, autoNow = 0, before = 0 } = {}) {
+  return now * 200 + Math.min(autoNow, 5) * 35 + before;
+}
+
+export function getAutoTopicKeywords(topicFile, topicContent, botRoot = process.cwd()) {
+  const cleanFile = typeof topicFile === 'string' ? topicFile.trim() : '';
+  if (
+    !cleanFile ||
+    cleanFile !== path.basename(cleanFile) ||
+    cleanFile.includes('..') ||
+    cleanFile.startsWith('.') ||
+    !cleanFile.toLowerCase().endsWith('.md')
+  ) {
+    return [];
+  }
+
+  const resolvedRoot = path.resolve(botRoot);
+  const topicsPath = path.join(resolvedRoot, 'data', 'memory', 'topics', cleanFile);
+  const stem = cleanFile.replace(/\.md$/i, '');
+  const libDir = path.join(resolvedRoot, LIBRARY_DIR, stem);
+
+  let tMtime = 0;
+  if (isSafeBotSubpath(resolvedRoot, topicsPath, { expectDir: false })) {
+    try { tMtime = fs.lstatSync(topicsPath).mtimeMs; } catch {}
+  }
+
+  const validLibFiles = [];
+  if (isSafeBotSubpath(resolvedRoot, libDir, { expectDir: true })) {
+    try {
+      for (const d of fs.readdirSync(libDir, { withFileTypes: true })) {
+        if (!d.isFile() || d.isSymbolicLink()) continue;
+        if (!d.name.endsWith('.md') || d.name.startsWith('.')) continue;
+        validLibFiles.push(d.name);
+      }
+      validLibFiles.sort();
+    } catch {}
+  }
+
+  const contentHash = fastTextHash(topicContent);
+  const libSig = validLibFiles.join('|');
+  const cacheKey = topicsPath;
+  const cached = autoTopicTermsCache.get(cacheKey);
+  if (cached && cached.tMtime === tMtime && cached.contentHash === contentHash && cached.libSig === libSig) {
+    return cached.terms;
+  }
+
+  const stemTerms = new Set();
+  const libTerms = new Set();
+  const headingTerms = new Set();
+
+  const lowerStem = stem.toLowerCase();
+  if (lowerStem.length >= 3 && !AUTO_TOPIC_STOPWORDS.has(lowerStem)) {
+    stemTerms.add(lowerStem);
+    stemTerms.add(`${lowerStem}.md`);
+  }
+
+  const addSingleCandidate = (targetSet, rawToken) => {
+    const s = String(rawToken || '').trim().toLowerCase().replace(/^[#*-\s]+|[#*-\s]+$/g, '');
+    if (!s || AUTO_TOPIC_STOPWORDS.has(s)) return;
+    if (/^\d+$/.test(s) || /^\d{4}-\d{1,2}(?:-\d{1,2})?$/.test(s) || MEASURE_TOKEN_RE.test(s)) return;
+    if (/^[a-z0-9._-]+$/.test(s)) {
+      const isShortAlnumTag = /^\d+[a-z][a-z0-9]*$|^[a-z]\d+$/.test(s) && s.length >= 2;
+      if ((s.length >= 4 || isShortAlnumTag) && !AUTO_TOPIC_STOPWORDS.has(s)) {
+        targetSet.add(s);
+      }
+      return;
+    }
+    const len = [...s].length;
+    if (len < 2 || len > 24) return;
+    if (/^(?:第[一二三四五六七八九十百\d]+[章节部分条篇]?|[一二三四五六七八九十]+)$/.test(s)) return;
+    targetSet.add(s);
+    if (len > 4) {
+      const stripped = s.replace(GENERIC_CJK_SUFFIX_RE, '').trim();
+      const sLen = [...stripped].length;
+      if (stripped && stripped !== s && sLen >= 2 && !AUTO_TOPIC_STOPWORDS.has(stripped)) {
+        targetSet.add(stripped);
+      }
+    }
+  };
+
+  const addClauseCandidates = (targetSet, rawSeg) => {
+    const cleaned = String(rawSeg || '')
+      .trim()
+      .replace(/^\s*(?:第[一二三四五六七八九十百\d]+[章节部分条篇]\s*|[一二三四五六七八九十]+\s*[、.．]\s*|\d+(?:\.\d+)*\s*[、.．)\）]\s*)/, '');
+    if (!cleaned) return;
+    addSingleCandidate(targetSet, cleaned);
+    for (const sub of cleaned.split(/(?:与|及|以及|和|或|跟|关于)/)) {
+      const trimmedSub = sub.trim().replace(/^的+|的+$/g, '');
+      if (trimmedSub && trimmedSub !== cleaned) {
+        addSingleCandidate(targetSet, trimmedSub);
+      }
+    }
+  };
+
+  for (const fn of validLibFiles) {
+    const baseNoExt = fn.replace(/\.md$/i, '');
+    addClauseCandidates(libTerms, baseNoExt);
+    for (const seg of baseNoExt.split(/[_\-\s、，,。：:；;（）()【】「」《》/+|]+/)) {
+      addClauseCandidates(libTerms, seg);
+    }
+  }
+
+  let inFence = false;
+  for (const line of String(topicContent || '').split('\n')) {
+    if (/^\s*(?:`{3,}|~{3,})/.test(line)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    const hm = line.match(/^#{1,4}\s+(.+)$/);
+    if (!hm) continue;
+    const headingBody = hm[1]
+      .trim()
+      .replace(/^\s*(?:第[一二三四五六七八九十百\d]+[章节部分条篇]\s*|[一二三四五六七八九十]+\s*[、.．]\s*|\d+(?:\.\d+)*\s*[、.．)\）]\s*)/, '');
+    for (const seg of headingBody.split(/[\s、，,。：:；;（）()【】「」《》/+|—&_~`]+/)) {
+      addClauseCandidates(headingTerms, seg);
+    }
+  }
+
+  // Prioritize stem + library filenames first so long heading lists never starve library files!
+  const combined = new Set([...stemTerms, ...[...libTerms].slice(0, 60), ...headingTerms]);
+  const out = [...combined].slice(0, 120);
+  autoTopicTermsCache.set(cacheKey, { tMtime, contentHash, libSig, terms: out });
+  if (autoTopicTermsCache.size > 128) {
+    const firstKey = autoTopicTermsCache.keys().next().value;
+    if (firstKey !== undefined) autoTopicTermsCache.delete(firstKey);
+  }
+  return out;
+}
+
 export function loadTopicMemory(messageText, botRoot = process.cwd()) {
-  const topicsDir = path.join(botRoot, 'data', 'memory', 'topics');
+  const resolvedRoot = path.resolve(botRoot);
+  const topicsDir = path.join(resolvedRoot, 'data', 'memory', 'topics');
   const current = String(messageText || '').toLowerCase();
-  const earlier = recentUserTexts(2, messageText, botRoot).join('\n').toLowerCase();
+  const earlier = recentUserTexts(2, messageText, resolvedRoot).join('\n').toLowerCase();
   const hits = [];
-  for (const topic of loadTopicsConfig(botRoot)) {
+  for (const topic of loadTopicsConfig(resolvedRoot)) {
+    const topicPath = path.join(topicsDir, topic.file);
+    if (!isSafeBotSubpath(resolvedRoot, topicPath, { expectDir: false })) continue;
+    let content = '';
+    try { content = fs.readFileSync(topicPath, 'utf-8').trim(); } catch {}
+    if (!content) continue;
     const now = topic.keywords.filter((k) => matchesKeyword(current, k)).length;
     const before = now ? 0 : topic.keywords.filter((k) => matchesKeyword(earlier, k)).length;
-    if (!now && !before) continue;
-    let content = '';
-    try { content = fs.readFileSync(path.join(topicsDir, topic.file), 'utf-8').trim(); } catch {}
-    if (content) hits.push({ ...topic, content, score: now * 100 + before });
+    const autoNow = getAutoTopicKeywords(topic.file, content, resolvedRoot).filter((k) =>
+      matchesKeyword(current, k)
+    ).length;
+    if (!now && !before && !autoNow) continue;
+    hits.push({ ...topic, content, score: scoreTopicHit({ now, autoNow, before }) });
   }
   if (!hits.length) return '';
   const ranked = [...hits].sort((a, b) => b.score - a.score);
@@ -270,4 +474,64 @@ export function loadBotMemory(messageText = '', botRoot = process.cwd()) {
   result += libraryHint(botRoot);
 
   return result;
+}
+
+export function loadBotRules(botRoot = process.cwd()) {
+  const agentsDir = path.join(botRoot, '.agents');
+  const rulesDir = path.join(agentsDir, 'rules');
+  try {
+    const agentsStat = fs.lstatSync(agentsDir);
+    if (agentsStat.isSymbolicLink() || !agentsStat.isDirectory()) return '';
+    const rulesStat = fs.lstatSync(rulesDir);
+    if (rulesStat.isSymbolicLink() || !rulesStat.isDirectory()) return '';
+  } catch {
+    return '';
+  }
+
+  let names = [];
+  try {
+    names = fs.readdirSync(rulesDir)
+      .filter((name) => !name.startsWith('.') && name.endsWith('.md'))
+      .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  } catch {
+    return '';
+  }
+
+  const sections = [];
+  let filesCount = 0;
+  let remainingChars = TOTAL_RULES_MAX_CHARS;
+
+  for (const name of names) {
+    if (filesCount >= MAX_RULES_FILES || remainingChars <= 0) break;
+    const filePath = path.join(rulesDir, name);
+    let st;
+    try {
+      st = fs.lstatSync(filePath);
+    } catch {
+      continue;
+    }
+    if (st.isSymbolicLink() || !st.isFile()) continue;
+
+    let raw = '';
+    try {
+      raw = fs.readFileSync(filePath, 'utf-8').trim();
+    } catch {
+      continue;
+    }
+    filesCount += 1;
+    if (!raw) continue;
+
+    const perFileChars = [...raw].slice(0, RULE_MAX_CHARS);
+    const allowedChars = perFileChars.slice(0, remainingChars);
+    if (!allowedChars.length) break;
+    remainingChars -= allowedChars.length;
+    sections.push(`[${name}]\n${allowedChars.join('')}`);
+  }
+
+  if (!sections.length) return '';
+  return `<bot_rules>\n${sections.join('\n\n')}\n</bot_rules>`;
+}
+
+export function hashBotRules(botRoot = process.cwd()) {
+  return crypto.createHash('sha1').update(loadBotRules(botRoot)).digest('hex').slice(0, 16);
 }

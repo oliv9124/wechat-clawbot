@@ -14,7 +14,7 @@ python3 .agents/skills/bilibili/scripts/bilibili.py "<B站链接或分享文本>
 ```
 
 - 默认只取文字：拿得到这个视频自己的字幕就直接读（几秒钟）。B站的字幕接口不稳定，经常给别的视频的字幕或者不给，脚本会核对、对不上就不用，改成下载音频转文字（要排队，视频越长越慢，可以先跟用户说一声）。
-- 用户明确说"下载这个视频"时才加 `--download-video`：MP4 放在 `data/downloads/bilibili/`，用原生视频卡片发给用户。
+- 用户明确说"下载这个视频"时才加 `--download-video`：MP4 放在 `data/downloads/bilibili/`，在回复末尾单独一行附上 `file://<video_path>`，系统会自动按原生可播放视频卡片发给用户（不要手动调用底层发送函数）。
 - 输出是 JSON：`text` 逐字稿、`summary` 要点、`from_subtitle` 是不是读的字幕、`video_path` 下载了视频才有。
 
 ## 凭证
