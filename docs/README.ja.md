@@ -5,7 +5,7 @@
 # WeChat ClawBot
 
 <p>
-  <b>Tencent 公式 WeChat ClawBot (iLink) チャネル経由で、ローカルのコーディング CLI エージェントを 1 対 1 の WeChat チャットへ直結するセルフホスト型マルチインスタンスランタイム。</b>
+  <b>自ら「回帰テストに合格して進化する」WeChat パーソナル AI：ローカルの 4 大コーディング CLI を直結し、4 層 Git 管理 Markdown メモリと非 root サンドボックスを備えたセルフホスト基盤。</b>
 </p>
 
 <p>
@@ -14,6 +14,7 @@
 
 <p>
   <a href="https://github.com/oliv9124/wechat-clawbot/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/oliv9124/wechat-clawbot/ci.yml?style=flat-square&label=CI&color=10b981" alt="CI"></a>
+  <img src="https://img.shields.io/badge/Self--Evolution-Golden%20Probes%20Gated-059669?style=flat-square" alt="Golden Probes Gated">
   <img src="https://img.shields.io/badge/Node.js-%3E%3D20-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >= 20">
   <img src="https://img.shields.io/badge/Docker-non--root%20(uid%201000)-2496ed?style=flat-square&logo=docker&logoColor=white" alt="Docker non-root">
   <img src="https://img.shields.io/badge/Linux-systemd--sandbox-38bdf8?style=flat-square&logo=linux&logoColor=white" alt="systemd sandbox">
@@ -25,122 +26,92 @@
 
 ---
 
-WeChat ClawBot は、ローカル環境にインストール・認証済みのコーディング CLI エージェント（`agy`、`codex`、`claude`、`gemini`）を Tencent 公式の WeChat ClawBot iLink チャネルへ接続します。独自の中継 API ゲートウェイや外部データベースを必要とせず、各 CLI が持つツール実行、Web 検索、ファイル操作、スキル、およびサブスクリプション枠をそのまま利用します。
+チャット連携型の個人 AI アシスタントの多くは、単なる API ラッパーでローカル開発ツールを持たないか、「自己進化」と称して無検証のままプロンプトを書き換え続け、徐々に品質が劣化するかのどちらかに陥りがちです。
 
-1 台のホスト上で完全に分離された複数のボットを同時稼働できます。各ボットは WeChat 認証、ペルソナ、4 層 Markdown メモリ、行動ルール、回帰プローブ、定期タスクを `bots/<name>/` 配下に保持し、非 root Docker コンテナまたは Linux `systemd` ユーザーサンドボックス内で動作します。
-
-<p align="center">
-  <img src="assets/feature-showcase.webp" alt="WeChat ClawBot チャット体験、マルチ CLI フェイルオーバー、サンドボックス分離" width="100%">
-</p>
-
-## システムアーキテクチャ
-
-<p align="center">
-  <img src="assets/architecture-overview.webp" alt="WeChat ClawBot システムアーキテクチャと夜間自己進化パイプライン" width="100%">
-</p>
-
-各ボットインスタンスは、ディスク上の永続キューと `127.0.0.1` の認証付き Webhook で連携する 3 つの Node.js プロセスで構成されます。
-
-1. **メッセージ受信プロセス (`core/wechat_forwarder.js`)**：Tencent iLink をロングポーリングで同期し、音声（`SILK_V3` および `OPUS 48kHz` 対応）、画像、ドキュメントを復号・保存します。処理前に `data/inbox/pending/` へ書き出すため、再起動時もメッセージは失われません。
-2. **対話オーケストレータ (`core/routine_server.js`)**：連続メッセージの結合、4 層メモリと `.agents/rules/*.md` の注入、ステートフル CLI セッション管理、レート制限時の自動フェイルオーバーを担います。90 秒を超える処理はバックグラウンドへ移行し、並行チャットをブロックしません。プロンプトはすべて `stdin` 経由で渡されるため、`/proc` の引数に会話内容は露出しません。
-3. **スケジューラ (`core/scheduler.js`)**：`tasks.js` と `data/reminders.json` を 10 秒以内にホットリロードし、WeChat の 24 時間プッシュ送信ウィンドウを追跡します（ウィンドウ閉鎖中は通知を保留し、次回の受信時に即座に再送します）。毎日 `03:00` にメモリ整理とプローブ検証付きの自己進化を実行します。
-
-### 主な技術的特徴
-
-- **WeChat ネイティブのマルチモーダル入出力**：QR コードをスキャンした単一の WeChat アカウントのみを許可し、第三者のメッセージは破棄します。音声文字起こしと復号音声パスの引き渡し、画像認識、ファイル送受信、チャンク再試行と IP ローテーションを備えた再生可能な Type-5 ネイティブ動画カードに対応します。
-- **4 種の CLI ブレインとクォータ遮断機**：`agy`（Google Antigravity CLI）、`codex`（OpenAI Codex CLI）、`claude`（Claude Code）、`gemini`（Gemini CLI）を標準サポートします。プライマリ CLI が `429` や上限に達するとリセット時刻を記録し、クールダウン中は子プロセス起動をゼロに抑えて予備ブレインへ自動退避します。
-- **単一ソースの共有認証ストア**：OAuth トークンを `/var/lib/clawbot/auth/<brain>/`（Docker では `./shared-auth`）に一元化し、`clawbot auth sync` と `clawbot-auth-sync` で各ボットのホームへシンボリックリンク配布します。トークン更新時のリンク上書きによる認証ドリフトを防ぎます。
-- **完全非 root の同構サンドボックス**：管理者用の `owner_bot` を含む全チャットボットを非特権ユーザーで隔離実行でき、Git メモリスナップショットや提案承認は `clawbot-manager` の非同期ファイルキュー経由で安全に処理されます。
-- **Golden Probes ゲート付き夜間自己進化**：日中のテレメトリ異常（ユーザー指摘、ツール異常終了、トピック未ロード、90 秒超の遅延）からルールやキーワード更新案を生成し、2 段階の対照プローブ試験を無劣化で通過したパッチのみを自動適用します。
+**WeChat ClawBot** は Tencent 公式の 1 対 1 WeChat ClawBot（iLink）チャネルとローカルの認証済みコーディング CLI（`agy`、`codex`、`claude`、`gemini`）を直結し、**回帰テストゲート付きの夜間自己進化**と **Git 管理された 4 層 Markdown メモリ**によって、日々の失敗を安全に自己修復します。
 
 ---
 
-## クイックスタート（方法 1：Docker デプロイ）
+## 4 つのコア特徴
 
-Docker イメージには Node.js 22、`git`、`ffmpeg`、`python3` が同梱されており、非 root ユーザー `clawbot`（`uid 1000`）で `scripts/docker-entrypoint.sh` を起動します。
+### 1. 回帰テストゲート付きの夜間自己進化（試験に合格したパッチのみ適用）
 
-### 1. コンテナの起動
+<p align="center">
+  <img src="assets/spotlight-evolution.webp" alt="回帰テストゲート付き夜間自己進化ループ" width="100%">
+</p>
+
+- **日中の摩擦をゼロ遅延で記録**：テレメトリサイドカー（`core/telemetry.js`）がユーザーの指摘（`user_correction`）、ツール異常終了（`tool_error`）、トピック未プリロード（`topic_miss`）、90 秒超の遅延（`slow_task_90s`）を自動マスキングして `data/history/events_YYYY-MM-DD.jsonl` に保存します。異常ゼロの日は深夜 `03:00` に `50 ms` 未満・`0` トークンで即スキップします。
+- **静的ファイアウォール + 読み取り専用 `/tmp` A/B 試験**：生成された `.agents/rules/*.md` や `topics.json` の更新案は、シンボリックリンク脱出や危険コマンドを遮断する静的検査を通過した後、`0o444` 読み取り専用サンドボックス上で Tier-1（`300 ms` 未満・`0` トークンのルーティング検証）と Tier-2（直列 `90s` の実機ターン A/B 比較）を受け、**退化ゼロ（0 Regressions）**の場合のみ適用されます。
+- **失敗原因付き自動追試とワンタップ巻き戻し**：初回不合格時は失敗診断を添えて 1 回だけ自動修正・再試験し、それでも通らないパッチは破棄して朝 `06:00` のダイジェストで 1 行通知します。適用済みの変更も WeChat で `撤销 1` と返信するだけで即座にロールバックできます。
+
+### 2. 4 大ローカルコーディング CLI 直結と自動クォータ退避
+
+<p align="center">
+  <img src="assets/spotlight-brains.webp" alt="4大コーディングCLI直結とクォータ遮断機" width="100%">
+</p>
+
+- **4 種の CLI アダプタ内蔵**：`agy`（Google Antigravity CLI）、`codex`（OpenAI Codex CLI）、`claude`（Claude Code）、`gemini`（Gemini CLI）をそのまま駆動。WeChat トーク内から `大脑`、`模型`、`推理强度`、`额度`、または `用 claude <質問>` で即座に切り替えられます。
+- **対称型クォータ遮断機と単一共有認証ストア**：プライマリ CLI が `429` 上限に達するとリセット時刻を記録し、クールダウン中は `< 2 ms`・子プロセス起動ゼロで予備 CLI へ自動フェイルオーバーします。OAuth トークンは `/var/lib/clawbot/auth/<brain>/` に一元化され、シンボリックリンクと `clawbot-auth-sync` で全ボット間に安全共有されます。
+
+### 3. ブラックボックス DB 不要：移管のみで削除しない 4 層 Git メモリ
+
+<p align="center">
+  <img src="assets/spotlight-memory.webp" alt="4層Git管理Markdownメモリ" width="100%">
+</p>
+
+- **監査可能な 4 層 Markdown**：毎ターン読み込む `MEMORY.md`（上限 `3,000` 文字、`📌` ピン留め保護）、キーワード・見出し・ファイル名で最大 2 冊マウントする `data/memory/topics/*.md`（各 `5,000` 文字・最大 `60` キーワード）、無制限の `data/memory/library/`、月次年表 `data/memory/timeline/YYYY-MM.md` で構成されます。
+- **LLM 直接書き込みゼロの深夜整理**：`03:00` の整理では LLM は JSON 変更リストのみを出力し、ホスト側が欠落ゼロ・ピン留め保持を検証してから Git にコミットします。WeChat から `记忆改动` や `撤销记忆 2` でいつでも差分確認・復元が可能です。
+
+### 4. Tencent 公式 iLink マルチモーダルと完全非 root サンドボックス
+
+<p align="center">
+  <img src="assets/spotlight-sandbox.webp" alt="公式WeChat iLinkマルチモーダルと非rootサンドボックス" width="100%">
+</p>
+
+- **ネイティブ WeChat 対話体験**：QR スキャンで単一オーナーのみを認証。再生可能な Type-5 ネイティブ動画カード（チャンク CDN 再試行・IP ローテーション）、`SILK_V3` / `OPUS 48kHz` 音声復号パス引き渡し、24 時間送信ウィンドウ閉鎖時の保留・自動再送、90 秒超タスクのバックグラウンド移行を備えます。
+- **管理者ボットを含む完全非 root 隔離**：Docker（`uid 1000`）または Linux `systemd` のボット別ユーザー・cgroup スライス・`InaccessiblePaths` により、1 台の VPS で家族や用途別のボットを安全に同居させられます。受信メッセージは `data/inbox/pending/` に永続化され、プロンプトはすべて `stdin` 経由で `/proc` から秘匿されます。
+
+---
+
+## システムアーキテクチャ全体像
+
+<p align="center">
+  <img src="assets/architecture-overview.webp" alt="WeChat ClawBot システムアーキテクチャと自己進化パイプライン" width="100%">
+</p>
+
+---
+
+## クイックスタート
+
+### 方法 1：Docker デプロイ
 
 ```bash
 git clone https://github.com/oliv9124/wechat-clawbot.git
 cd wechat-clawbot
 docker compose up -d
-```
 
-### 2. CLI エージェントの配置と認証
-
-利用する CLI（`agy`、`codex`、`claude`、`gemini` のいずれか 1 つ以上）をホスト側の `./homes/starter-bot/.local/bin`（コンテナ内 `/home/clawbot/.local/bin`）に配置し、ログインまたは `./shared-auth` からの同期を行います。`claude` 等をデフォルトブレインにする場合：
-
-```bash
-docker compose exec clawbot clawbot bot brains starter-bot --set claude --default claude
-```
-
-### 3. WeChat QR ログインとヘルスチェック
-
-```bash
+# 利用する CLI を ./homes/starter-bot/.local/bin に配置して認証後、WeChat QR ログインを実行：
 docker compose exec clawbot clawbot login
 docker compose exec clawbot clawbot doctor
 ```
 
-ターミナルに表示される QR コードを WeChat で読み取り、チャット画面から最初のメッセージを 1 通送信して 24 時間送信ウィンドウを有効化します。`bot_token` 検出後 5 秒以内に `wechat_forwarder.js` が自動起動します。
-
----
-
-## クイックスタート（方法 2：Linux / macOS ホスト直接実行）
-
-1. Node.js 20 以上（Node.js 22 推奨）、`npm`、`git`、および 1 つ以上の対応 CLI を準備します（動画スキルを使う場合は Python 3.10+ と `ffmpeg` も導入）。
-2. 依存パッケージと `bots/starter-bot` を初期化します：
+### 方法 2：Linux / macOS ホスト直接実行
 
 ```bash
 bash install.sh
-```
-
-3. WeChat にログインして PM2 プロセスを起動します：
-
-```bash
 node bin/clawbot.js login starter-bot
 node bin/clawbot.js start starter-bot
 node bin/clawbot.js status
 node bin/clawbot.js doctor
 ```
 
----
-
-## マルチ CLI ブレインと WeChat チャット内コマンド
-
-ボットごとに利用できる CLI は保護された `bots/<name>/config.json` で独立制御され、`admin` / `user` ロールとは分離されています。
+マルチボット管理・認証同期・プローブ試験・サンドボックス導入コマンド：
 
 ```bash
 clawbot bot add family-bot --role user --default-brain claude --allow-brains claude,gemini
-clawbot bot brains starter-bot --enable codex,claude,gemini
 clawbot auth sync --from /root --all
-```
-
-WeChat のトーク画面から以下のコマンドを送信すると、LLM トークンを消費せずランタイムが直接応答します：
-
-| WeChat コマンド | 動作内容 |
-| :--- | :--- |
-| `大脑` (`/brain`) | 有効なブレインとクォータ状態を表示（5 分以内に番号返信で切替） |
-| `模型` / `GPT 模型` / `claude 模型` / `gemini 模型` | 対象ブレインのモデル選択メニューを表示 |
-| `推理强度` / `claude 推理强度` | `codex` または `claude` の推論強度レベルを変更 |
-| `额度` | 有効な各ブレインの残りクォータとリセット時刻を照会 |
-| `用 GPT <質問>` / `用 claude <質問>` / `用 gemini <質問>` | この 1 回だけ指定した予備ブレインで回答（デフォルト設定は維持） |
-| `切到 GPT` / `切回默认` | 以降の対話ブレインを切替、またはデフォルト設定へ即時復帰 |
-| `记忆改动` / `撤销记忆 2` | Git 管理された最近のメモリ・ルール差分を確認、または番号指定でロールバック |
-| `提案` / `批准提案 1` / `驳回提案 1` | 夜間に生成された L2 スキル・共有レイヤー改善提案の一覧・承認・却下 |
-| `清除记忆` | ディスク上の長期 Markdown メモリを保持したまま対話セッションのみを新規作成 |
-
----
-
-## 4 層 Markdown メモリと夜間自己進化
-
-1. **監査可能な 4 層ディスクメモリ**：毎ターン読み込むコアプロファイル `MEMORY.md`（上限 `3,000` 文字、`📌` ピン留め行は保護）、キーワード・見出し・ファイル名で最大 2 冊自動マウントされるトピック `data/memory/topics/*.md`（各 `5,000` 文字・最大 `60` キーワード）、オンデマンド参照用の無制限ライブラリ `data/memory/library/`、月次タイムライン `data/memory/timeline/YYYY-MM.md` で構成されます。上限超過分は削除せずライブラリへ自動移管し、全変更を Git に記録します。
-2. **対照 Golden Probes ゲート (`core/evolution.js` + `core/probe_runner.js`)**：異常イベントがゼロの日は `50 ms` 未満・`0` トークンでスキップします。候補パッチは静的ファイアウォール通過後、`/tmp` 読み取り専用サンドボックス上で Tier-1（`300 ms` 未満・`0` トークンのルーティング検証）と Tier-2（直列・タイムアウト `90s` の実機ターン検証）を受けます。初回失敗時は失敗診断を添えて 1 回だけ自動再試験し、それでも通らないパッチは破棄して朝 `06:00` のダイジェストで 1 行通知します。
-
-ローカルでのプローブ検証および全テストの実行：
-
-```bash
 node scripts/run_probes.mjs --bot-dir bots/starter-bot --cases bots/starter-bot/probes.example.json --mode routing
+sudo bash deploy/sandbox/install_sandbox.sh --apply
 npm run check && npm test && npm run verify
 ```
 
