@@ -31,15 +31,16 @@ async function runVerifyCli(args, opts = {}) {
 
 test('verify_clawbot passes all 4 trunk scenarios, preserves JSON evidence after teardown, and stays within perf/RSS budgets', async (t) => {
   const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clawbot-verify-pass-test-'));
+  const isolatedTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'clawbot-verify-isolated-tmp-'));
   t.after(() => {
     fs.rmSync(outDir, { recursive: true, force: true });
+    fs.rmSync(isolatedTmp, { recursive: true, force: true });
   });
 
-  const beforeTmpEntries = new Set(
-    fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith('clawbot-test-'))
+  const res = await runVerifyCli(
+    ['--scenario', 'consolidation,history-undo,quota-state,webhook-merge', '--out-dir', outDir],
+    { env: { ...process.env, TMPDIR: isolatedTmp, TMP: isolatedTmp, TEMP: isolatedTmp } }
   );
-
-  const res = await runVerifyCli(['--scenario', 'consolidation,history-undo,quota-state,webhook-merge', '--out-dir', outDir]);
   assert.equal(
     res.code,
     0,
@@ -47,8 +48,8 @@ test('verify_clawbot passes all 4 trunk scenarios, preserves JSON evidence after
   );
 
   const afterTmpEntries = fs
-    .readdirSync(os.tmpdir())
-    .filter((n) => n.startsWith('clawbot-test-') && !beforeTmpEntries.has(n));
+    .readdirSync(isolatedTmp)
+    .filter((n) => n.startsWith('clawbot-test-'));
   assert.deepEqual(afterTmpEntries, [], 'All temporary clawbot-test-* sandboxes must be cleaned up');
 
   const summaryPath = path.join(outDir, 'summary.json');

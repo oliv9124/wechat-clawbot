@@ -11,6 +11,7 @@
   },
   "scripts": {
     "check": "node scripts/check.mjs",
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test --test-concurrency=2 test/*.test.mjs",
+    "verify": "node scripts/verify_clawbot.mjs"
   }
 }
