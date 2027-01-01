@@ -14,6 +14,7 @@
 | `manager.js` | 宿主机多实例管理守护进程：每 60 秒将各实例记忆与配置变更提交至 `/var/lib/clawbot/memory-history/<bot>`，并异步处理 `owner_bot` 发起的跨实例查看改动、撤销与提案审批 |
 | `monitor.js` | 每 30 秒巡检所有实例心跳、登录状态、定时任务漏发、systemd 服务健康度与工作区洁净度，按 6 小时去重窗口经微信或邮件告警 |
 | `wechat_reply.js` | 微信 iLink 发送封装：文本清洗、图片、文件及 Type 5 原生视频卡片（流式分块 CDN 上传、IP 轮换与低速熔断重试） |
+| `quote_cache.js` | 微信「引用回复」历史图文、文件、语音路径与 64 位 `message_id` 本地缓存解析（双向支持引用用户旧图与机器人已发媒体） |
 | `inbox.js` | 基于磁盘原子重命名的持久化收件箱队列（`pending/` -> `processing/` -> 完成清理或移入 `failed/`） |
 | `login.js` | 终端二维码扫码绑定单一授权微信号，原子写入 `config.json` 并锁定文件权限 |
 

@@ -8,6 +8,14 @@ import { fileURLToPath } from 'node:url';
 import { loadConfig, loadRuntimeState, saveRuntimeState, describeText, describePath, LOG_CONTENT, mergeRecentTokens } from './wechat_reply.js';
 import { enqueueInbox, markMediaDownloading, clearMediaDownloading, clearAllMediaDownloading } from './inbox.js';
 import { raiseAlert } from './alert.js';
+import {
+  buildQuoteEntry,
+  formatQuotedMessageContext,
+  insertBuiltQuoteEntry,
+  parseIlinkJson,
+  recordQuoteEntries,
+  resolveQuotedMessage,
+} from './quote_cache.js';
 
 // 凭证过期后多久再试一次：退出重启只会每几秒撞一次接口，没有意义（环境变量仅供测试缩短）
 const CREDENTIAL_RETRY_MS = Number(process.env.FORWARDER_CREDENTIAL_RETRY_MS) || 10 * 60 * 1000;
@@ -205,7 +213,7 @@ async function startPolling() {
         continue;
       }
 
-      const data = await res.json();
+      const data = parseIlinkJson(await res.text());
 
       // 检查错误码：凭证过期时发一次告警，然后放慢到每 10 分钟试一次，等主人重新扫码
       if (data.errcode === -14) {
@@ -237,6 +245,8 @@ async function startPolling() {
       // 这一批每条消息的回复凭证：每个凭证只能用 8~10 次，都记下来，发送时一个用满了可以换下一个
       const newTokens = [];
       let latestUserMessageAt = 0;
+      const batchQuoteStore = { by_id: {}, by_svr: {} };
+      const pendingQuoteRecords = [];
       for (const msg of msgs) {
         // 默认只记事件概要；完整事件里有消息原文、context_token 和媒体解密密钥
         const itemTypes = (msg.item_list || []).map((i) => i.type).join(',') || '无';
@@ -345,12 +355,43 @@ async function startPolling() {
               }
             }
 
-            // 引用消息解析
+            // 引用消息解析（自动还原历史消息全文，并挂载被引用的历史图片、文档、视频或语音原文件路径）
             if (item.ref_msg) {
-              const refTitle = item.ref_msg.title || '';
-              if (refTitle) {
-                text = `[引用微信消息: ${refTitle}]\n${text}`;
+              const resolvedQuote = await resolveQuotedMessage(item.ref_msg, {
+                botDir: botRoot,
+                batchStore: batchQuoteStore,
+                downloadMedia: downloadAndDecryptMedia,
+              });
+              const quoteBlock = formatQuotedMessageContext(resolvedQuote);
+              if (quoteBlock) {
+                text = text ? `${quoteBlock}\n${text}` : quoteBlock;
               }
+              if (resolvedQuote && resolvedQuote.voices.length > 0) {
+                for (const qv of resolvedQuote.voices) {
+                  if (!voiceFiles.some((v) => v.path === qv.path)) {
+                    voiceFiles.push(qv);
+                  }
+                }
+              }
+            }
+          }
+
+          // 将本条用户原始文本与落盘媒体记入引用缓存（供后续跨轮次或同批次「引用回复」追问）
+          if (msg.message_id || msg.svr_id) {
+            const rawQuoteRecord = {
+              messageId: msg.message_id,
+              svrId: msg.svr_id,
+              from: 'user',
+              at: Number(msg.create_time_ms) || Date.now(),
+              text: text.trim() || (voiceTexts.length > 0 ? voiceTexts.join(' ') : ''),
+              images: imagePaths,
+              files: filePaths,
+              voices: voiceFiles,
+            };
+            const builtQuote = buildQuoteEntry(rawQuoteRecord);
+            if (builtQuote) {
+              insertBuiltQuoteEntry(batchQuoteStore, builtQuote);
+              pendingQuoteRecords.push(rawQuoteRecord);
             }
           }
 
@@ -395,6 +436,10 @@ async function startPolling() {
         } finally {
           clearMediaDownloading(downloadingMarker);
         }
+      }
+
+      if (pendingQuoteRecords.length > 0) {
+        recordQuoteEntries(botRoot, pendingQuoteRecords);
       }
 
       // 整批消息都已落盘，才推进同步游标；中途崩溃会重新拉到这批，靠 message_id 去重

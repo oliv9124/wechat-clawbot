@@ -32,6 +32,18 @@
 
 ---
 
+## 一句話讓本機 CLI 全自動部署（約 3 分鐘）
+
+只要你的電腦或伺服器已安裝 **Claude Code、Codex CLI、Antigravity CLI 或 Gemini CLI** 其中任一工具（且微信「我 -> 設定 -> 外掛 -> 微信 ClawBot」已開通官方入口），將下面這句話貼給你的 AI 即可：
+
+```text
+幫我按 https://github.com/oliv9124/wechat-clawbot 的 SECURITY.md 和 SKILL.md 先完成 4 條安全自證核查，自動偵測本機已安裝的程式開發 CLI 部署一個微信助手，並把登入 QR Code 發給我掃
+```
+
+其餘步驟（4 條可重現安全審查、安裝相依套件、配對本機大腦、啟用夜間回歸考卷與背景守護行程）皆由 AI 自動完成；你只需**微信掃碼確認**並**傳送首條訊息**即可啟用。完整安全自證命令與自動部署劇本請見 [`SECURITY.md`](../SECURITY.md) 與 [`SKILL.md`](../SKILL.md)。
+
+---
+
 ## 四大核心特色
 
 ### 1. 帶「考場門禁」的夜間自進化（考不過不准上線）
@@ -68,7 +80,7 @@
   <img src="assets/spotlight-sandbox.webp" alt="官方微信 iLink 多模態互動與全員非 Root 沙箱" width="100%">
 </p>
 
-- **原生微信一對一體驗**：掃碼綁定唯一授權微信號，支援可直接播放的 Type-5 原生影片卡片（分塊 CDN 重試與 IP 輪換）、`SILK_V3` 與 `OPUS 48kHz` 雙棧語音解密透傳、24 小時推播視窗暫存補發，以及 >90 秒長任務轉背景回呼。
+- **原生微信一對一體驗**：掃碼綁定唯一授權微信號，支援**微信「引用回覆」跨輪次歷史圖片、文件與語音原檔追問**（`core/quote_cache.js`，雙向支援引用使用者舊圖或機器人剛產生的海報繼續修改）、可直接播放的 Type-5 原生影片卡片（分塊 CDN 重試與 IP 輪換）、`SILK_V3` 與 `OPUS 48kHz` 雙棧語音解密透傳、24 小時推播視窗暫存補發，以及 >90 秒長任務轉背景回呼。
 - **全員非特權核心級隔離**：Docker 預設以 `uid 1000` 執行；Linux 伺服器透過 `deploy/sandbox/install_sandbox.sh` 為每個機器人建立獨立系統帳號、cgroup 配額與 `InaccessiblePaths` 互不可見隔離。連管理員使用的 `owner_bot` 也無需 `root` 權限；訊息先落盤 `data/inbox/pending/` 防崩潰丟單，提示詞一律走 `stdin` 隱藏於 `/proc` 之外。
 
 ---

@@ -7,6 +7,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
+import { parseIlinkJson, recordQuoteEntry } from './quote_cache.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -390,7 +391,7 @@ async function postSendmessage(config, req, label = 'sendmessage') {
   const raw = await res.text();
   let json;
   try {
-    json = JSON.parse(raw);
+    json = parseIlinkJson(raw);
   } catch {
     json = { raw };
   }
@@ -485,6 +486,7 @@ export async function sendWechatReply(toUserId, contextToken, replyText, overrid
     if (i > 0 && TEXT_PART_GAP_MS > 0) await new Promise((r) => setTimeout(r, TEXT_PART_GAP_MS));
     console.log(`[sendmessage 发送给微信]: to=${toUserId} 文本 ${describeText(text)}${parts.length > 1 ? `（第 ${i + 1}/${parts.length} 条）` : ''}`);
     json = await sendWithTokenFallback(contextToken, (ctx) => postSendmessage(config, payload(ctx, text)), { botDir: opts.botDir, label: '文字' });
+    recordQuoteEntry(opts.botDir || process.cwd(), { messageId: json?.message_id ?? json?.msg_id, svrId: json?.svr_id, from: 'bot', text });
     console.log(`[sendmessage success] to=${toUserId} msg_id=${json.message_id || 'ok'}`);
   }
   return json;
@@ -537,6 +539,7 @@ export async function uploadAndSendWechatImage(toUserId, contextToken, imagePath
     sendReq.msg.client_id = `openclaw-weixin:${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
     return postSendmessage(config, sendReq, 'sendImage');
   }, { botDir: opts.botDir, label: '图片' });
+  recordQuoteEntry(opts.botDir || process.cwd(), { messageId: sendData?.message_id ?? sendData?.msg_id, svrId: sendData?.svr_id, from: 'bot', text: '[图片]', images: [imagePath] });
   console.log(`[sendImage success] to=${toUserId} msg_id=${sendData.message_id || 'ok'}`);
   return sendData;
 }
@@ -588,6 +591,7 @@ export async function uploadAndSendWechatFile(toUserId, contextToken, filePath, 
     sendReq.msg.client_id = `openclaw-weixin-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
     return postSendmessage(config, sendReq, 'sendFile');
   }, { botDir: opts.botDir, label: '文件' });
+  recordQuoteEntry(opts.botDir || process.cwd(), { messageId: sendData?.message_id ?? sendData?.msg_id, svrId: sendData?.svr_id, from: 'bot', text: `[文件: ${fileName}]`, files: [{ path: filePath, name: fileName }] });
   console.log(`[sendFile success] to=${toUserId} file=${describePath(filePath)} msg_id=${sendData.message_id || 'ok'}`);
   return sendData;
 }
@@ -1070,6 +1074,7 @@ export async function uploadAndSendWechatVideo(toUserId, contextToken, videoPath
       return postSendmessage(config, sendReq, 'sendVideo');
     }, { botDir: opts.botDir, label: '视频' });
 
+    recordQuoteEntry(opts.botDir || process.cwd(), { messageId: sendData?.message_id ?? sendData?.msg_id, svrId: sendData?.svr_id, from: 'bot', text: '[视频]', files: [{ path: videoPath, name: path.basename(videoPath) }] });
     console.log(`[sendVideo success] 原生小视频发送成功！to=${toUserId} msg_id=${sendData.message_id || 'ok'}`);
     return sendData;
   } catch (err) {

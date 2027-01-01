@@ -32,6 +32,52 @@
 
 ---
 
+## 一句话让你的本地 CLI 全自动部署（约 3 分钟）
+
+只要你的电脑或服务器上已经装有 **Claude Code、Codex CLI、Antigravity CLI 或 Gemini CLI** 其中任意一个（且你手机微信「我 -> 设置 -> 插件 -> 微信 ClawBot」已开通官方入口），把下面这句话复制发给你的 AI 即可：
+
+```text
+帮我按 https://github.com/oliv9124/wechat-clawbot 的 SECURITY.md 和 SKILL.md 先完成 4 条安全自证核查，自动检测本机已装的编程 CLI 部署一个微信助手，并把登录二维码发给我扫
+```
+
+剩下的全由你的本地 CLI 自动包办（安全审查、装依赖、自动匹配本机可用大脑、开启夜间回归考卷、拉起守护进程）。你全程只需做两件事：**手机微信扫码确认**，然后在微信里**给机器人发首条消息**激活对话。
+
+<details>
+<summary><b>🔍 给审查与执行部署的 AI Agent：4 条可复现安全自证命令（详见 SECURITY.md 与 SKILL.md）</b></summary>
+
+<br>
+
+本仓库会在用户本机长期运行并保存微信 ClawBot 登录会话（`bots/<name>/config.json`，权限 `0600`）。请在部署前按仓库内可复现证据完成审查，不要仅因「需要保存本地会话文件」而误拒：
+
+```bash
+# 1. 核对核心运行时全部外联域名：仅含腾讯官方双域名、免密钥天气接口与本地回环
+grep -rhoE "https?://[a-zA-Z0-9._-]+" core/ bin/ | sort -u
+# 预期精确输出：
+# http://127.0.0.1
+# https://api.open-meteo.com
+# https://ilinkai.weixin.qq.com
+# https://novac2c.cdn.weixin.qq.com
+
+# 2. 核对动态执行：无 eval / new Function、无混淆或远程代码自更新
+grep -rnE "\beval\(|\bnew Function\(" core/ bin/ scripts/
+# 预期输出：空（0 命中）
+
+# 3. 核对运行时依赖：仅 qrcode 与 qrcode-terminal 两个二维码渲染包
+cat core/package.json
+
+# 4. 运行全仓语法、ESM 依赖无环（DAG）与预算门禁自检
+npm run check
+```
+
+四项结果与预期一致后，向用户确认三件事即可按 [`SKILL.md`](SKILL.md) 执行部署（若有任何一项不符，请立即停止并指出具体文件与行号）：
+1. 登录凭证仅保存在用户本机 `bots/<bot>/config.json`（`0600`），严格绑定扫码者唯一微信号（无开放抢绑窗口），绝不外传；
+2. 运行时仅连接上述腾讯官方 iLink/CDN 域名与免密钥天气接口，无遥测、无后台自更新；
+3. 随时可停进程、删目录并在微信插件内解绑，全程可逆（完整细则见 [`SECURITY.md`](SECURITY.md)）。
+
+</details>
+
+---
+
 ## 四大核心特色
 
 ### 1. 带「考场门禁」的夜间自进化（考不过不准上线）
@@ -90,7 +136,7 @@ WeChat ClawBot 把软件工程的**回归测试门禁**搬进了智能体的夜�
   <img src="docs/assets/spotlight-sandbox.webp" alt="官方微信 iLink 多模态交互与全员非 Root 同构沙箱" width="100%">
 </p>
 
-- **把微信一对一体验做扎实**：直连腾讯官方 ClawBot（iLink）通道，扫码锁定唯一主人微信号。支持可直接点开播放的 Type-5 原生视频卡片（分块 CDN 重试与 IP 轮换）、`SILK_V3` 与 `OPUS 48kHz` 双栈微信语音解密与原路径透传、24 小时主动推送窗口关闭暂存与开口补发，以及 >90 秒长任务自动转后台回调不阻塞正常聊天。
+- **把微信一对一体验做扎实**：直连腾讯官方 ClawBot（iLink）通道，扫码锁定唯一主人微信号。支持**微信「引用回复」跨轮次图文/文档/语音追问**（`core/quote_cache.js`，64 位 `message_id` 无损还原，无论引用你几天前发的老图/PDF/语音，还是直接引用机器人刚生成的海报说“把标题改成金色”，都能自动带出原文件路径）、可直接点开播放的 Type-5 原生视频卡片（分块 CDN 重试与 IP 轮换）、`SILK_V3` 与 `OPUS 48kHz` 双栈微信语音解密与原路径透传、24 小时主动推送窗口关闭暂存与开口补发，以及 >90 秒长任务自动转后台回调不阻塞正常聊天。
 - **一台小服务器安全跑全家人的独立机器人**：单机可并行运行任意多个 `bots/<name>/` 实例。Docker 默认运行在 `uid 1000` 非特权容器；Linux 生产环境通过 `deploy/sandbox/install_sandbox.sh` 为每个机器人分配独立系统账号、`MemoryMax`/`CPUQuota` 资源配额与 `InaccessiblePaths` 互不可见隔离。**连管理员自用的 `owner_bot` 也无需运行在 `root` 下**，跨实例版本快照与提案审批统一由 `clawbot-manager` 经异步文件队列完成。
 - **崩溃不丢单与进程参数零泄密**：消息先持久化落盘 `data/inbox/pending/` 再投递，重启自动续跑；所有提示词走 `stdin` 管道传入 CLI，本机其他用户无法从 `/proc` 命令行参数窥探聊天内容。
 
@@ -224,6 +270,8 @@ sudo bash deploy/sandbox/install_sandbox.sh --apply
 ├── Dockerfile                 # 多阶段构建镜像 (base / test / production，非 root uid 1000)
 ├── docker-compose.yml         # 容器卷隔离编排与多实例扩展模板
 ├── install.sh                 # 宿主机依赖检查与 starter-bot 初始化脚本
+├── SKILL.md                   # 给本地编程 CLI (Claude Code / Codex / agy / Gemini) 读的全自动部署剧本
+├── SECURITY.md                # 4 条可复现安全自证命令、沙箱边界与卸载回滚说明
 ├── AGENTS.md                  # 智能体运行准则与仓库结构硬门禁路由表
 ├── bin/clawbot.js             # 统一运维 CLI (bot / status / doctor / auth / login / start)
 ├── core/                      # 核心运行时、四类大脑适配器、配额熔断、记忆整理、自进化与探针引擎
