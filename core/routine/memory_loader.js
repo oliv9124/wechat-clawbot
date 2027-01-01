@@ -476,6 +476,89 @@ export function loadBotMemory(messageText = '', botRoot = process.cwd()) {
   return result;
 }
 
+export function hasRuleTriggerFrontmatter(raw) {
+  const text = String(raw ?? '').replace(/^\uFEFF/, '');
+  const m = text.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
+  if (!m) return false;
+  return /^[ \t]*trigger[ \t]*:[ \t]*\S+/m.test(m[1]);
+}
+
+export function stripRuleFrontmatter(raw) {
+  const text = String(raw ?? '').replace(/^\uFEFF/, '');
+  return text.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n)+/, '');
+}
+
+export function ensureRuleTriggerFrontmatter(raw) {
+  const text = String(raw ?? '').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
+  const trimmed = text.trim();
+  if (!trimmed) return '';
+  if (hasRuleTriggerFrontmatter(text)) {
+    return text.endsWith('\n') ? text : `${text}\n`;
+  }
+  const fmMatch = text.match(/^---\n([\s\S]*?)\n---(?:\n([\s\S]*))?$/);
+  if (fmMatch) {
+    const fmBody = fmMatch[1].trimEnd();
+    const rest = (fmMatch[2] ?? '').replace(/^\n+/, '');
+    const combined = `---\ntrigger: always_on\n${fmBody ? `${fmBody}\n` : ''}---\n${rest ? `\n${rest}` : ''}`;
+    return combined.endsWith('\n') ? combined : `${combined}\n`;
+  }
+  return `---\ntrigger: always_on\n---\n\n${trimmed}\n`;
+}
+
+export function syncBotRuleTriggersOnDisk(botRoot = process.cwd()) {
+  const agentsDir = path.join(botRoot, '.agents');
+  const rulesDir = path.join(agentsDir, 'rules');
+  try {
+    const aSt = fs.lstatSync(agentsDir);
+    if (aSt.isSymbolicLink() || !aSt.isDirectory()) return [];
+    const rSt = fs.lstatSync(rulesDir);
+    if (rSt.isSymbolicLink() || !rSt.isDirectory()) return [];
+  } catch {
+    return [];
+  }
+
+  let names = [];
+  try {
+    names = fs.readdirSync(rulesDir)
+      .filter((name) => !name.startsWith('.') && name.endsWith('.md'))
+      .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  } catch {
+    return [];
+  }
+
+  const healed = [];
+  for (const name of names) {
+    const filePath = path.join(rulesDir, name);
+    let st;
+    try {
+      st = fs.lstatSync(filePath);
+    } catch {
+      continue;
+    }
+    if (st.isSymbolicLink() || !st.isFile()) continue;
+    let raw;
+    try {
+      raw = fs.readFileSync(filePath, 'utf-8');
+    } catch {
+      continue;
+    }
+    if (!raw.trim() || hasRuleTriggerFrontmatter(raw)) continue;
+    const updated = ensureRuleTriggerFrontmatter(raw);
+    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+    try {
+      fs.writeFileSync(tmpPath, updated, { encoding: 'utf-8', mode: st.mode & 0o777 });
+      if (typeof process.getuid === 'function' && process.getuid() === 0) {
+        try { fs.chownSync(tmpPath, st.uid, st.gid); } catch {}
+      }
+      fs.renameSync(tmpPath, filePath);
+      healed.push(name);
+    } catch {
+      try { fs.unlinkSync(tmpPath); } catch {}
+    }
+  }
+  return healed;
+}
+
 export function loadBotRules(botRoot = process.cwd()) {
   const agentsDir = path.join(botRoot, '.agents');
   const rulesDir = path.join(agentsDir, 'rules');
@@ -514,7 +597,7 @@ export function loadBotRules(botRoot = process.cwd()) {
 
     let raw = '';
     try {
-      raw = fs.readFileSync(filePath, 'utf-8').trim();
+      raw = stripRuleFrontmatter(fs.readFileSync(filePath, 'utf-8')).trim();
     } catch {
       continue;
     }

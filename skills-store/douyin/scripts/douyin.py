@@ -44,7 +44,7 @@ def parse_video_id_from_url(url):
 
 
 def _parse_router_data_item(html):
-    m = re.search(r'window\._ROUTER_DATA\s*=\s*(\{.*?\})\s*</script>', html or '', re.S)
+    m = re.search(r'window\._ROUTER_DATA\s*=\s*(\{.*?\})\s*;?\s*</script>', html or '', re.S)
     if not m:
         return {}
     try:
@@ -243,6 +243,16 @@ def _candidate_video_urls(video_obj):
     return candidates
 
 
+def _is_non_media_payload(content_type, head_bytes):
+    ct = (content_type or '').split(';', 1)[0].strip().lower()
+    if ct in ('text/html', 'application/xhtml+xml', 'application/json', 'text/plain'):
+        return f'非媒体响应头 ({ct})'
+    prefix = (head_bytes or b'')[:256].lstrip().lower()
+    if prefix.startswith((b'<!doctype', b'<html', b'<head', b'<body', b'<script', b'{"error"', b'{"status_code"')):
+        return '响应体为 HTML/风控页面而非媒体流'
+    return None
+
+
 def _download_stream(urls, out_path, ua, referer):
     last_err = None
     for u in urls:
@@ -250,13 +260,24 @@ def _download_stream(urls, out_path, ua, referer):
         try:
             req = urllib.request.Request(u, headers={'User-Agent': ua, 'Referer': referer})
             with urllib.request.urlopen(req, timeout=60) as resp, open(tmp_path, 'wb') as f:
+                ct = resp.headers.get('Content-Type', '') if getattr(resp, 'headers', None) else ''
                 total = 0
+                checked_head = False
+                bad_reason = None
                 while True:
                     chunk = resp.read(1 << 20)
                     if not chunk:
                         break
+                    if not checked_head:
+                        checked_head = True
+                        bad_reason = _is_non_media_payload(ct, chunk)
+                        if bad_reason:
+                            break
                     f.write(chunk)
                     total += len(chunk)
+                if bad_reason:
+                    last_err = bad_reason
+                    continue
             if total > 1024:
                 os.replace(tmp_path, out_path)
                 return True, None
@@ -289,7 +310,7 @@ def download(text, output_dir=None):
 
     meta = _extract_meta(aweme, video_id)
     out_dir = downloads_dir('douyin', output_dir)
-    safe = re.sub(r'[\\/*?:"<>|# \r\n\t]+', '_', meta['desc'] or meta['aweme_id'])[:50].strip('_') or meta['aweme_id']
+    safe = re.sub(r'[\\/*?:"<>|#()\'`\[\] \r\n\t]+', '_', meta['desc'] or meta['aweme_id'])[:50].strip('_') or meta['aweme_id']
 
     images = aweme.get('images') or []
     if images and isinstance(images, list):

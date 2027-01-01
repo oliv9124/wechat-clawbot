@@ -234,7 +234,7 @@ useStandaloneHistory(botDir);
 snapshotAll({ botsDir, force: true });
 const rulePath = path.join(botDir, '.agents', 'rules', 'temp-rule.md');
 fs.mkdirSync(path.dirname(rulePath), { recursive: true });
-fs.writeFileSync(rulePath, '# 临时草稿规则\\n\\n- 这是一条待撤销的测试规则。\\n', 'utf8');
+fs.writeFileSync(rulePath, '---\\ntrigger: always_on\\n---\\n\\n# 临时草稿规则\\n\\n- 这是一条待撤销的测试规则。\\n', 'utf8');
 snapshotAll({ botsDir, force: true });
 const digest = buildDigest({ botsDir, bot: path.basename(botDir) });
 if (digest) markDigestDelivered(digest);

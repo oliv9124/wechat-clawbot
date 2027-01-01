@@ -8,6 +8,8 @@ import {
   MAX_RULES_FILES,
   RULE_MAX_CHARS,
   TOTAL_RULES_MAX_CHARS,
+  hasRuleTriggerFrontmatter,
+  stripRuleFrontmatter,
 } from '../core/routine/memory_loader.js';
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -275,7 +277,11 @@ export function checkMemoryAndRuleBudgets(repoRoot = ROOT_DIR, { botRelDirs = ['
       }
       if (!st.isFile() || !name.endsWith('.md')) continue;
       mdFiles.push(name);
-      const len = charCount(fs.readFileSync(full, 'utf8'));
+      const rawRule = fs.readFileSync(full, 'utf8');
+      if (!hasRuleTriggerFrontmatter(rawRule)) {
+        errors.push(`${botRel}/.agents/rules/${name} missing YAML frontmatter "trigger: always_on" (required by agy >= 1.6.7)`);
+      }
+      const len = charCount(stripRuleFrontmatter(rawRule).trim());
       totalChars += len;
       if (len > RULE_MAX_CHARS) {
         errors.push(`${botRel}/.agents/rules/${name} exceeds RULE_MAX_CHARS (${len} > ${RULE_MAX_CHARS})`);

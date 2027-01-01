@@ -10,9 +10,12 @@ import {
   MAX_RULES_FILES,
   RULE_MAX_CHARS,
   TOTAL_RULES_MAX_CHARS,
+  ensureRuleTriggerFrontmatter,
+  hasRuleTriggerFrontmatter,
   hashBotRules,
   loadBotMemory,
   loadBotRules,
+  syncBotRuleTriggersOnDisk,
 } from '../core/routine/memory_loader.js';
 import { buildTurnPrompts } from '../core/brains/index.js';
 import {
@@ -260,6 +263,7 @@ test('check_guards passes on repository and catches cycles, stale ratchets, laye
   assert.ok(budgetCheck.errors.some((e) => e.includes('exceeds RULE_MAX_CHARS')));
   assert.ok(budgetCheck.errors.some((e) => e.includes('exceeds MAX_RULES_FILES')));
   assert.ok(budgetCheck.errors.some((e) => e.includes('exceed TOTAL_RULES_MAX_CHARS')));
+  assert.ok(budgetCheck.errors.some((e) => e.includes('missing YAML frontmatter')));
 
   // 3. AGENTS.md & dist/public/AGENTS.md gate-path negative control
   const agentsFixture = makeTempDir('clawbot-guard-agents-');
@@ -292,10 +296,14 @@ test('check_guards passes on repository and catches cycles, stale ratchets, laye
     'README.en.md',
     'README.md',
     'docker-compose.yml',
+    'SECURITY.md',
+    'SKILL.md',
     'install.sh',
     'package.json',
   ]) {
-    fs.copyFileSync(path.join(REPO_ROOT, rel), path.join(leakRepo, rel));
+    if (fs.existsSync(path.join(REPO_ROOT, rel))) {
+      fs.copyFileSync(path.join(REPO_ROOT, rel), path.join(leakRepo, rel));
+    }
   }
   fs.mkdirSync(path.join(leakRepo, 'deploy'), { recursive: true });
   fs.copyFileSync(path.join(REPO_ROOT, 'deploy', 'set_alert_email.sh'), path.join(leakRepo, 'deploy', 'set_alert_email.sh'));
@@ -414,4 +422,37 @@ test('loadBotMemory + loadBotRules combined latency stays under 10ms median acro
   samples.sort((a, b) => a - b);
   const medianMs = (samples[24] + samples[25]) / 2;
   assert.ok(medianMs < 10, `Expected median < 10ms, got ${medianMs.toFixed(2)}ms`);
+});
+
+test('YAML trigger frontmatter is auto-healed for agy 1.6.7+, excluded from rule char budgets, and stripped from <bot_rules> (#1)', async (t) => {
+  const sb = createSandboxEnv({ botName: 'starter-bot' });
+  t.after(async () => {
+    await sb.cleanup();
+  });
+
+  assert.equal(hasRuleTriggerFrontmatter('# No header'), false);
+  const normalized = ensureRuleTriggerFrontmatter('# Header Rule\n- item');
+  assert.equal(hasRuleTriggerFrontmatter(normalized), true);
+  assert.equal(ensureRuleTriggerFrontmatter(normalized), normalized);
+
+  const rulesDir = path.join(sb.botDir, '.agents', 'rules');
+  fs.mkdirSync(rulesDir, { recursive: true });
+  // Write exactly RULE_MAX_CHARS (1200) body chars without frontmatter, then auto-heal on disk
+  fs.writeFileSync(path.join(rulesDir, 'exact-cap.md'), '规'.repeat(RULE_MAX_CHARS), 'utf8');
+  const healed = syncBotRuleTriggersOnDisk(sb.botDir);
+  assert.deepEqual(healed, ['exact-cap.md']);
+  assert.deepEqual(syncBotRuleTriggersOnDisk(sb.botDir), []);
+
+  const diskRaw = fs.readFileSync(path.join(rulesDir, 'exact-cap.md'), 'utf8');
+  assert.equal(hasRuleTriggerFrontmatter(diskRaw), true);
+  assert.ok(diskRaw.length > RULE_MAX_CHARS);
+
+  // checkMemoryAndRuleBudgets counts body excluding frontmatter, so 1200 body chars + frontmatter passes!
+  const budgetRes = checkMemoryAndRuleBudgets(sb.tmpDir);
+  assert.equal(budgetRes.ok, true, `Expected 1200-char body + frontmatter to pass, got: ${budgetRes.errors.join('; ')}`);
+
+  // Non-agy <bot_rules> strips YAML frontmatter so tokens aren't wasted on trigger metadata
+  const loaded = loadBotRules(sb.botDir);
+  assert.equal(loaded.includes('trigger:'), false);
+  assert.equal((loaded.match(/规/g) || []).length, RULE_MAX_CHARS);
 });

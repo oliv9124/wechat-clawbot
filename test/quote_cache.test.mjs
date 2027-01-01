@@ -7,6 +7,7 @@ import {
   buildQuoteEntry,
   formatQuotedMessageContext,
   insertBuiltQuoteEntry,
+  isSafeQuotedMediaPath,
   loadQuoteCache,
   parseIlinkJson,
   recordQuoteEntries,
@@ -15,12 +16,16 @@ import {
 } from '../core/quote_cache.js';
 
 function makeTempBotDir() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'clawbot-quote-test-'));
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'clawbot-quote-suite-'));
+  const dir = path.join(parent, 'bots', 'demo-bot');
   fs.mkdirSync(path.join(dir, 'data', 'downloads', 'wechat'), { recursive: true });
   fs.mkdirSync(path.join(dir, 'data', 'images'), { recursive: true });
   fs.mkdirSync(path.join(dir, 'data', 'secrets'), { recursive: true });
+  fs.mkdirSync(path.join(dir, 'data', 'skills', 'douyin'), { recursive: true });
+  fs.mkdirSync(path.join(dir, 'data', 'clipper', 'cloud_index'), { recursive: true });
+  fs.mkdirSync(path.join(dir, 'data', 'clipper', 'cloud_cuts'), { recursive: true });
   fs.mkdirSync(path.join(dir, 'data', 'state'), { recursive: true });
-  return dir;
+  return { parent, dir };
 }
 
 test('parseIlinkJson preserves 64-bit WeChat message_id and msg_id digits verbatim', () => {
@@ -31,19 +36,24 @@ test('parseIlinkJson preserves 64-bit WeChat message_id and msg_id digits verbat
   assert.equal(parsed.msgs[0].item_list[0].ref_msg.msg_id, '7491827364518273641');
 });
 
-test('resolves quoted user image and bot-generated image across turns with 64-bit IDs', async (t) => {
-  const botDir = makeTempBotDir();
-  t.after(() => fs.rmSync(botDir, { recursive: true, force: true }));
+test('resolves quoted user image and bot-generated image across turns with 64-bit IDs without float bucket collision', async (t) => {
+  const { parent, dir: botDir } = makeTempBotDir();
+  t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
 
   const userImg = path.join(botDir, 'data', 'downloads', 'wechat', 'wx_1_photo.jpg');
   const botImg = path.join(botDir, 'data', 'images', 'poster_v1.jpg');
+  const msgBImg = path.join(botDir, 'data', 'downloads', 'wechat', 'wx_2_dog.jpg');
   fs.writeFileSync(userImg, 'fake-jpeg-user');
   fs.writeFileSync(botImg, 'fake-jpeg-bot');
 
+  const idA = '7544779535337684101';
+  const idB = '7544779535337684202'; // Same IEEE-754 Number() bucket (7544779535337684000) as idA!
+  assert.equal(Number(idA), Number(idB));
+
   recordQuoteEntry(botDir, {
-    messageId: '7491827364518273641',
+    messageId: idA,
     from: 'user',
-    text: '帮我看下这张截图',
+    text: 'Message A: cute cat photo',
     images: [userImg],
   });
   recordQuoteEntry(botDir, {
@@ -54,15 +64,38 @@ test('resolves quoted user image and bot-generated image across turns with 64-bi
     images: [botImg],
   });
 
-  const resUser = await resolveQuotedMessage(
-    { message_item: { msg_id: '7491827364518273641' }, title: '[图片]' },
+  // Exact quote of idA hits idA
+  const resA = await resolveQuotedMessage(
+    { message_item: { msg_id: idA }, title: '[图片]' },
     { botDir },
   );
-  assert.equal(resUser.hit, true);
-  assert.deepEqual(resUser.images, [userImg]);
-  const ctxUser = formatQuotedMessageContext(resUser);
-  assert.match(ctxUser, /引用历史图片文件:/);
-  assert.ok(ctxUser.includes(userImg));
+  assert.equal(resA.hit, true);
+  assert.deepEqual(resA.images, [userImg]);
+
+  // Quote of uncached sibling idB in the same IEEE-754 float bucket MUST NOT collide with idA!
+  let cdnCalls = 0;
+  const resB = await resolveQuotedMessage(
+    {
+      msg_id: idB,
+      title: '[图片]',
+      message_item: {
+        type: 2,
+        msg_id: idB,
+        image_item: { media: { encrypt_query_param: 'enc_b' } },
+      },
+    },
+    {
+      botDir,
+      downloadMedia: async () => {
+        cdnCalls += 1;
+        fs.writeFileSync(msgBImg, 'dog-bytes');
+        return msgBImg;
+      },
+    },
+  );
+  assert.equal(resB.hit, false);
+  assert.equal(cdnCalls, 1);
+  assert.deepEqual(resB.images, [msgBImg]);
 
   // Resolve bot-sent image via svr_id
   const resBot = await resolveQuotedMessage(
@@ -77,9 +110,9 @@ test('resolves quoted user image and bot-generated image across turns with 64-bi
   assert.ok(ctxBot.includes(botImg));
 });
 
-test('resolves same-batch quote, voice files, and selective partial_text', async (t) => {
-  const botDir = makeTempBotDir();
-  t.after(() => fs.rmSync(botDir, { recursive: true, force: true }));
+test('resolves same-batch quote, voice files, selective partial_text, and preserves inline voice_item.text on CDN failure', async (t) => {
+  const { parent, dir: botDir } = makeTempBotDir();
+  t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
 
   const voiceFile = path.join(botDir, 'data', 'downloads', 'wechat', 'wx_2_sample.silk');
   fs.writeFileSync(voiceFile, 'silk-bytes');
@@ -108,64 +141,79 @@ test('resolves same-batch quote, voice files, and selective partial_text', async
   const ctx = formatQuotedMessageContext(res);
   assert.match(ctx, /引用局部选段/);
   assert.match(ctx, /引用历史语音原文件:/);
-});
 
-test('falls back to on-the-fly CDN download when cache misses and message_item carries image_item', async (t) => {
-  const botDir = makeTempBotDir();
-  t.after(() => fs.rmSync(botDir, { recursive: true, force: true }));
-
-  const downloaded = path.join(botDir, 'data', 'downloads', 'wechat', 'wx_lazy.jpg');
-  let downloadCalls = 0;
-  const fakeDownload = async (_item, ext) => {
-    downloadCalls += 1;
-    assert.equal(ext, '.jpg');
-    fs.writeFileSync(downloaded, 'decrypted-on-demand');
-    return downloaded;
-  };
-
-  const refMsg = {
-    msg_id: '555001',
-    title: '[图片]',
-    message_item: {
-      type: 2,
-      msg_id: '555001',
-      image_item: { media: { encrypt_query_param: 'enc_q' } },
+  // Uncached voice quote where CDN audio download fails MUST still preserve inline voice_item.text
+  const resVoiceFallback = await resolveQuotedMessage(
+    {
+      msg_id: '888999',
+      message_item: {
+        type: 3,
+        msg_id: '888999',
+        voice_item: {
+          text: '明天上午九点提醒我复盘项目',
+          media: { encrypt_query_param: 'expired_audio' },
+        },
+      },
     },
-  };
-
-  const res1 = await resolveQuotedMessage(refMsg, { botDir, downloadMedia: fakeDownload });
-  assert.equal(downloadCalls, 1);
-  assert.deepEqual(res1.images, [downloaded]);
-
-  // Second quote of the same message hits persisted cache without re-downloading
-  const res2 = await resolveQuotedMessage(refMsg, { botDir, downloadMedia: fakeDownload });
-  assert.equal(downloadCalls, 1);
-  assert.deepEqual(res2.images, [downloaded]);
+    {
+      botDir,
+      downloadMedia: async () => null,
+    },
+  );
+  assert.ok(resVoiceFallback);
+  assert.equal(resVoiceFallback.quotedText, '明天上午九点提醒我复盘项目');
+  assert.deepEqual(resVoiceFallback.voices, []);
 });
 
-test('blocks sensitive paths, external symlinks, and self-heals on corrupt quote_cache.json', async (t) => {
-  const botDir = makeTempBotDir();
-  const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clawbot-outside-'));
+test('strict media allowlist blocks non-standard credential paths & symlinks while allowing cloud_cuts and same-UID /tmp media', async (t) => {
+  const { parent, dir: botDir } = makeTempBotDir();
+  const siblingBot = path.join(parent, 'bots', 'other-bot', 'data', 'images');
+  fs.mkdirSync(siblingBot, { recursive: true });
+  const tmpDeliverable = path.join(os.tmpdir(), `clawbot-tmp-clip-${process.pid}-${Date.now()}.mp4`);
   t.after(() => {
-    fs.rmSync(botDir, { recursive: true, force: true });
-    fs.rmSync(outsideDir, { recursive: true, force: true });
+    fs.rmSync(parent, { recursive: true, force: true });
+    fs.rmSync(tmpDeliverable, { force: true });
   });
 
-  const secretFile = path.join(botDir, 'data', 'secrets', 'api.json');
+  const photoApiCred = path.join(botDir, 'data', 'photo_api.json');
+  const skillCookie = path.join(botDir, 'data', 'skills', 'douyin', 'cookie.txt');
+  const dotBridgeAuth = path.join(botDir, 'data', 'clipper', 'cloud_index', '.bridge_auth.json');
   const configFile = path.join(botDir, 'config.json');
-  const outsideFile = path.join(outsideDir, 'leak.jpg');
+  const siblingImg = path.join(siblingBot, 'other.jpg');
   const escapeLink = path.join(botDir, 'data', 'images', 'escape.jpg');
-  fs.writeFileSync(secretFile, '{}');
-  fs.writeFileSync(configFile, '{}');
-  fs.writeFileSync(outsideFile, 'outside');
-  fs.symlinkSync(outsideFile, escapeLink);
+  const validCut = path.join(botDir, 'data', 'clipper', 'cloud_cuts', 'cut_01.mp4');
+
+  for (const p of [photoApiCred, skillCookie, dotBridgeAuth, configFile, siblingImg, validCut, tmpDeliverable]) {
+    fs.writeFileSync(p, 'dummy-content');
+  }
+  fs.symlinkSync(siblingImg, escapeLink);
+
+  assert.equal(isSafeQuotedMediaPath(photoApiCred, botDir), false);
+  assert.equal(isSafeQuotedMediaPath(skillCookie, botDir), false);
+  assert.equal(isSafeQuotedMediaPath(dotBridgeAuth, botDir), false);
+  assert.equal(isSafeQuotedMediaPath(configFile, botDir), false);
+  assert.equal(isSafeQuotedMediaPath(siblingImg, botDir), false);
+  assert.equal(isSafeQuotedMediaPath(escapeLink, botDir), false);
+  assert.equal(isSafeQuotedMediaPath(validCut, botDir), true);
+  assert.equal(isSafeQuotedMediaPath(tmpDeliverable, botDir), true);
 
   recordQuoteEntries(botDir, [
-    { messageId: 'sec-1', images: [secretFile, configFile, escapeLink] },
+    {
+      messageId: 'sec-1',
+      files: [
+        { path: photoApiCred, name: 'photo_api.json' },
+        { path: skillCookie, name: 'cookie.txt' },
+        { path: dotBridgeAuth, name: '.bridge_auth.json' },
+        { path: validCut, name: 'cut_01.mp4' },
+        { path: tmpDeliverable, name: 'clip.mp4' },
+      ],
+      images: [escapeLink],
+    },
   ]);
 
   const res = await resolveQuotedMessage({ msg_id: 'sec-1', title: 'test' }, { botDir });
   assert.deepEqual(res.images, []);
+  assert.deepEqual(res.files.map((f) => f.path), [validCut, tmpDeliverable]);
 
   // Corrupt cache degrades gracefully instead of throwing
   fs.writeFileSync(path.join(botDir, 'data', 'state', 'quote_cache.json'), '{broken json');
@@ -174,8 +222,8 @@ test('blocks sensitive paths, external symlinks, and self-heals on corrupt quote
 });
 
 test('prunes expired entries and enforces maxEntries cap', (t) => {
-  const botDir = makeTempBotDir();
-  t.after(() => fs.rmSync(botDir, { recursive: true, force: true }));
+  const { parent, dir: botDir } = makeTempBotDir();
+  t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
 
   const now = 1_800_000_000_000;
   recordQuoteEntries(

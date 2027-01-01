@@ -18,7 +18,7 @@ import {
   PushRateLimiter, newReplyTagsFile, cleanOldReplyTags,
   createDeliverer, deliverFastTurnResult, runBackgroundTurnDelivery,
 } from './routine/delivery.js';
-import { createChatLogger } from './routine/memory_loader.js';
+import { createChatLogger, syncBotRuleTriggersOnDisk } from './routine/memory_loader.js';
 import { recordActiveRuleHits } from './routine/proposals.js';
 import {
   BRAIN_LABELS, readRawBotConfig, isBrainAllowed, parseBrainCommand, formatTurnErrorReply,
@@ -44,6 +44,9 @@ import {
 export { flushPendingTelemetry };
 
 const botRoot = process.cwd();
+try {
+  syncBotRuleTriggersOnDisk(botRoot);
+} catch {}
 const MEMORY_MODE = memoryMode(botRoot);
 if (MEMORY_MODE === 'standalone') useStandaloneHistory(botRoot);
 const MEMORY_REVIEW = MEMORY_MODE === 'standalone';

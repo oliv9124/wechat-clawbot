@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -22,8 +22,10 @@ import {
 import {
   getAutoTopicKeywords,
   isSafeBotSubpath,
+  ensureRuleTriggerFrontmatter,
   loadBotMemory,
   loadBotRules,
+  syncBotRuleTriggersOnDisk,
   matchesKeyword,
   scoreTopicHit,
 } from './routine/memory_loader.js';
@@ -243,7 +245,12 @@ function copyRealDirectoryTree(srcDir, dstDir, { allowStoreSkillSymlinks = false
         storeRoot,
       });
     } else if (st.isFile()) {
-      fs.copyFileSync(srcFull, dstFull);
+      if (path.basename(srcDir) === 'rules' && entry.name.endsWith('.md') && !entry.name.startsWith('.')) {
+        const raw = fs.readFileSync(srcFull, 'utf8');
+        fs.writeFileSync(dstFull, ensureRuleTriggerFrontmatter(raw), 'utf8');
+      } else {
+        fs.copyFileSync(srcFull, dstFull);
+      }
     }
   }
 }
@@ -259,7 +266,63 @@ function readSafeRegularJsonObject(filePath) {
   }
 }
 
-function stageBotDirectory(sourceBotRoot, stageRoot) {
+const executableDirCache = new Map();
+
+export function isDirectoryExecutable(dirPath, { useCache = true } = {}) {
+  if (!dirPath || typeof dirPath !== 'string') return false;
+  const resolved = path.resolve(dirPath);
+  if (useCache && executableDirCache.has(resolved)) {
+    return executableDirCache.get(resolved);
+  }
+  let probeFile = null;
+  try {
+    fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+    probeFile = path.join(
+      dirPath,
+      `.clawbot-exec-check-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.sh`
+    );
+    fs.writeFileSync(probeFile, '#!/bin/sh\nexit 0\n', { encoding: 'utf8', mode: 0o700 });
+    const res = spawnSync(probeFile, [], { timeout: 2000, stdio: 'ignore' });
+    const ok = res.status === 0 && !res.error;
+    executableDirCache.set(resolved, ok);
+    return ok;
+  } catch {
+    executableDirCache.set(resolved, false);
+    return false;
+  } finally {
+    if (probeFile) {
+      try { fs.unlinkSync(probeFile); } catch {}
+    }
+  }
+}
+
+export function resolveProbeTempRoot({
+  botRoot = process.cwd(),
+  env = process.env,
+  candidates = null,
+  execCheck = isDirectoryExecutable,
+} = {}) {
+  const homeDir = String(env?.HOME || os.homedir() || '').trim();
+  const defaultCandidates = [
+    String(env?.CLAWBOT_PROBE_TMPDIR || '').trim(),
+    os.tmpdir(),
+    homeDir ? path.join(homeDir, '.cache', 'clawbot-probes-tmp') : '',
+    path.join(path.resolve(botRoot), 'data', 'state', '.probe-tmp'),
+  ].filter((d) => typeof d === 'string' && d.trim());
+
+  const list = Array.isArray(candidates) && candidates.length > 0 ? candidates : defaultCandidates;
+  for (const cand of list) {
+    const resolved = path.resolve(cand);
+    if (execCheck(resolved)) {
+      return resolved;
+    }
+  }
+  const fallback = path.resolve(list[list.length - 1] || os.tmpdir());
+  fs.mkdirSync(fallback, { recursive: true, mode: 0o700 });
+  return fallback;
+}
+
+function stageBotDirectory(sourceBotRoot, stageRoot, { includeVenv = true } = {}) {
   fs.mkdirSync(stageRoot, { recursive: true });
   // Explicitly copy ONLY whitelisted memory/persona/rules/skills files (never config.json or data/skills cookies).
   for (const singleRel of ['MEMORY.md', 'topics.json']) {
@@ -293,7 +356,9 @@ function stageBotDirectory(sourceBotRoot, stageRoot) {
     allowStoreSkillSymlinks: true,
     storeRoot: SKILLS_STORE_DIR,
   });
-  stageReadOnlyVenvView(sourceBotRoot, stageRoot);
+  if (includeVenv) {
+    stageReadOnlyVenvView(sourceBotRoot, stageRoot);
+  }
   fs.mkdirSync(path.join(stageRoot, 'data', 'state'), { recursive: true });
 }
 
@@ -354,7 +419,10 @@ function applyCandidateOverlays(candidateRoot, candidateOverlays = {}) {
           fs.unlinkSync(targetPath);
         }
       } catch {}
-      fs.writeFileSync(targetPath, content, typeof content === 'string' ? 'utf8' : undefined);
+      const writeVal = (typeof content === 'string' && /^\.agents\/rules\/[^/]+\.md$/.test(rel))
+        ? ensureRuleTriggerFrontmatter(content)
+        : content;
+      fs.writeFileSync(targetPath, writeVal, typeof writeVal === 'string' ? 'utf8' : undefined);
     } else {
       throw new Error(`Overlay "${rawRel}" value must be string, Buffer, or null`);
     }
@@ -1639,22 +1707,29 @@ export async function runContrastiveProbes({
     max: 0,
   };
 
-  const stageBaseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clawbot-probes-'));
+  const probeTmpRoot = normalizedMode === 'full' ? resolveProbeTempRoot({ botRoot: resolvedBotRoot, env }) : os.tmpdir();
+  const stageBaseDir = fs.mkdtempSync(path.join(probeTmpRoot, 'clawbot-probes-'));
   const baselineRoot = path.join(stageBaseDir, 'baseline');
   const candidateRoot = path.join(stageBaseDir, 'candidate');
   const shimBinDir = path.join(stageBaseDir, 'shim-bin');
   const shimLogPath = path.join(stageBaseDir, 'shim-calls.jsonl');
 
   try {
-    stageBotDirectory(resolvedBotRoot, baselineRoot);
-    stageBotDirectory(resolvedBotRoot, candidateRoot);
-    applyCandidateOverlays(candidateRoot, candidateOverlays);
-    if (normalizedMode !== 'routing') {
+    const needSandboxIsolation = normalizedMode !== 'routing';
+    const hasCandidateOverlays = Boolean(candidateOverlays && Object.keys(candidateOverlays).length > 0);
+    const reuseBaselineForRouting = !needSandboxIsolation && !hasCandidateOverlays;
+
+    stageBotDirectory(resolvedBotRoot, baselineRoot, { includeVenv: needSandboxIsolation });
+    if (!reuseBaselineForRouting) {
+      stageBotDirectory(resolvedBotRoot, candidateRoot, { includeVenv: needSandboxIsolation });
+      applyCandidateOverlays(candidateRoot, candidateOverlays);
+    }
+    if (needSandboxIsolation) {
       setupSideEffectShim(stageBaseDir, shimBinDir);
     }
 
     const selectedTier2Cases =
-      normalizedMode === 'routing'
+      !needSandboxIsolation
         ? []
         : selectTier2Cases({
             regularCases: regularValidated,
@@ -1667,23 +1742,32 @@ export async function runContrastiveProbes({
           });
     const selectedTier2Ids = new Set(selectedTier2Cases.map((c) => c.id));
 
-    lockStageReadOnly(baselineRoot);
-    lockStageReadOnly(candidateRoot);
+    if (needSandboxIsolation) {
+      lockStageReadOnly(baselineRoot);
+      lockStageReadOnly(candidateRoot);
+    }
 
     // Tier 1: routing_and_prompt across ALL cases + replayProbes (0 LLM tokens).
     const tier1T0 = performance.now();
     const baselineStageCache = createStageTier1Cache(baselineRoot);
-    const candidateStageCache = createStageTier1Cache(candidateRoot);
+    const candidateStageCache = reuseBaselineForRouting ? baselineStageCache : createStageTier1Cache(candidateRoot);
     const tier1ByCaseId = new Map();
     for (const item of allCases) {
       const baseT1 = evaluateTier1Case(item, baselineRoot, {
         brainId: resolvedBrainId,
         stageCache: baselineStageCache,
       });
-      const candT1 = evaluateTier1Case(item, candidateRoot, {
-        brainId: resolvedBrainId,
-        stageCache: candidateStageCache,
-      });
+      const candT1 = reuseBaselineForRouting
+        ? {
+            ...baseT1,
+            mounted_topics: [...baseT1.mounted_topics],
+            overflow_topics: [...baseT1.overflow_topics],
+            failures: [...baseT1.failures],
+          }
+        : evaluateTier1Case(item, candidateRoot, {
+            brainId: resolvedBrainId,
+            stageCache: candidateStageCache,
+          });
       tier1ByCaseId.set(item.id, { baseline: baseT1, candidate: candT1 });
     }
     rssTracker.sample(0);

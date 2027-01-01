@@ -8,6 +8,8 @@ import {
   MAX_RULES_FILES,
   RULE_MAX_CHARS,
   TOTAL_RULES_MAX_CHARS,
+  ensureRuleTriggerFrontmatter,
+  stripRuleFrontmatter,
 } from './memory_loader.js';
 
 export const EVOLUTION_STATE_REL = 'data/state/evolution_state.json';
@@ -493,7 +495,7 @@ export function loadEvolutionState(botRoot = process.cwd()) {
 
 const RULE_HIT_THROTTLE_MS = 3600_000;
 const GENERIC_RULE_ANCHORS = new Set([
-  'rule', 'rules', 'md', 'markdown', 'json', 'true', 'false', 'bash', 'node', 'python', 'python3',
+  'rule', 'rules', 'md', 'trigger', 'always_on', 'markdown', 'json', 'true', 'false', 'bash', 'node', 'python', 'python3',
   'and', 'the', 'for', 'with', 'from', 'into', 'only', 'auto', 'use', 'old', 'new', 'bot', 'app',
   'cli', 'api', 'all', 'not', 'non', 'via', 'per', 'get', 'set', 'run', 'opt', 'bin', 'usr', 'srv',
   'var', 'tmp', 'etc', 'lib', 'src', 'data', 'core', 'concise', 'tone', 'style', 'format', 'reply',
@@ -930,21 +932,26 @@ export function validateBotProposalTarget(
     if (!danger.ok) {
       return { ok: false, rel: classified.rel, reason: danger.reason };
     }
-    const len = charCount(patchContent);
+    const bodyOnly = stripRuleFrontmatter(patchContent).trim();
+    if (!bodyOnly) {
+      return { ok: false, rel: classified.rel, reason: 'rule body after YAML frontmatter must be non-empty' };
+    }
+    const len = charCount(bodyOnly);
     if (len > RULE_MAX_CHARS) {
       return { ok: false, rel: classified.rel, reason: `rule exceeds RULE_MAX_CHARS (${len} > ${RULE_MAX_CHARS})` };
     }
+    const normalizedRule = ensureRuleTriggerFrontmatter(patchContent);
     const existing = readExistingRulesMap(botRoot);
     if (!existing.ok) {
       return { ok: false, rel: classified.rel, reason: existing.reason };
     }
     const nextMap = new Map(existing.map);
-    nextMap.set(classified.fileName, patchContent);
+    nextMap.set(classified.fileName, normalizedRule);
     if (nextMap.size > MAX_RULES_FILES) {
       return { ok: false, rel: classified.rel, reason: `rules file count exceeds MAX_RULES_FILES (${nextMap.size} > ${MAX_RULES_FILES})` };
     }
     let totalChars = 0;
-    for (const val of nextMap.values()) totalChars += charCount(val);
+    for (const val of nextMap.values()) totalChars += charCount(stripRuleFrontmatter(val).trim());
     if (totalChars > TOTAL_RULES_MAX_CHARS) {
       return { ok: false, rel: classified.rel, reason: `total rules chars exceed TOTAL_RULES_MAX_CHARS (${totalChars} > ${TOTAL_RULES_MAX_CHARS})` };
     }
@@ -953,7 +960,7 @@ export function validateBotProposalTarget(
       rel: classified.rel,
       kind: 'rule',
       action: 'write',
-      content: patchContent.endsWith('\n') ? patchContent : `${patchContent}\n`,
+      content: normalizedRule,
     };
   }
 

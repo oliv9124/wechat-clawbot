@@ -1138,3 +1138,77 @@ process.stdout.write(JSON.stringify({
   assert.equal(clearedDirect.includes('claude'), true);
   assert.equal(clearedDirect.includes('gemini'), true);
 });
+
+test('delivery video boundaries (#5) and botRoot-scoped quote_cache (#7b)', async (t) => {
+  const { createDeliverer } = await import('../core/routine/delivery.js');
+  const { loadQuoteCache } = await import('../core/quote_cache.js');
+  const sb = createSandboxEnv({ botName: 'starter-bot' });
+  const otherCwd = fs.mkdtempSync(path.join(sb.tmpDir, 'wrong-cwd-'));
+  const mock = await startMockIlinkWithCdn();
+  t.after(async () => {
+    await mock.close();
+    await sb.cleanup();
+  });
+
+  const dyDir = path.join(sb.botDir, 'data', 'downloads', 'douyin');
+  const clipDir = path.join(sb.botDir, 'data', 'clipper', 'cloud_cuts');
+  fs.mkdirSync(dyDir, { recursive: true });
+  fs.mkdirSync(clipDir, { recursive: true });
+
+  const parenQuoteVideo = path.join(dyDir, "75123_实操合集(建议收藏)_Don't_miss.mp4");
+  const unmentionedFreshVideo = path.join(dyDir, '75999_unmentioned_fresh.mp4');
+  const clipperCutVideo = path.join(clipDir, 'cand_078_jujue.mp4');
+  fs.writeFileSync(parenQuoteVideo, 'mp4-bytes-1');
+  fs.writeFileSync(unmentionedFreshVideo, 'mp4-bytes-2');
+  fs.writeFileSync(clipperCutVideo, 'mp4-bytes-3');
+
+  // Set mtime to 25 minutes ago (> old 10-minute cutoff) to verify long transcribe turns still deliver explicit file://
+  const twentyFiveMinAgo = new Date(Date.now() - 25 * 60_000);
+  fs.utimesSync(parenQuoteVideo, twentyFiveMinAgo, twentyFiveMinAgo);
+
+  // Explicit standalone and inline file:// preserves ) and ' in existing filenames and ignores 10-min cutoff
+  const exStandalone = extractMediaPaths(`视频拆解好了：\nfile://${parenQuoteVideo}`, sb.botDir);
+  assert.deepEqual(exStandalone.videos, [parenQuoteVideo]);
+  const exInline = extractMediaPaths(`视频链接（file://${parenQuoteVideo}）请查收。`, sb.botDir);
+  assert.deepEqual(exInline.videos, [parenQuoteVideo]);
+
+  // Implicit backtick path mention or unmentioned fresh social/clipper video MUST NOT auto-push
+  const exImplicit = extractMediaPaths(
+    `文件已存到 \`${parenQuoteVideo}\` 和 \`${clipperCutVideo}\`，未附协议头`,
+    sb.botDir
+  );
+  assert.deepEqual(exImplicit.videos, []);
+
+  // Bare filename mention in attachTurnMedia MUST NOT auto-attach clipper/video files
+  const attachedVideoAttempt = attachTurnMedia('刚切出 cand_078_jujue.mp4 片段', Date.now() - 5000, [], sb.botDir);
+  assert.equal(attachedVideoAttempt.includes('file://'), false);
+
+  // createDeliverer passes { botDir: botRoot } so quote_cache writes to botRoot even when process.cwd() differs
+  fs.writeFileSync(
+    path.join(sb.botDir, 'config.json'),
+    JSON.stringify({
+      bot_token: 'wx-tok-01',
+      ilink_bot_id: 'bot-quote-test',
+      base_url: mock.baseUrl,
+    }),
+    'utf8'
+  );
+  const prevCwd = process.cwd();
+  process.chdir(otherCwd);
+  try {
+    const deliver = createDeliverer({
+      botRoot: sb.botDir,
+      pushRateLimiter: new PushRateLimiter({ minIntervalMs: 1, maxPerWindow: 20, windowMs: 60_000 }),
+    });
+    await deliver('user-quote-1', 'ctx-tok-1', '机器人出图说明', '机器人出图说明', false, '帮我画张图');
+  } finally {
+    process.chdir(prevCwd);
+  }
+
+  assert.equal(fs.existsSync(path.join(otherCwd, 'data', 'state', 'quote_cache.json')), false);
+  const botCache = loadQuoteCache(sb.botDir);
+  const entries = Object.values(botCache.by_id);
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].from, 'bot');
+  assert.match(entries[0].text, /机器人出图说明/);
+});

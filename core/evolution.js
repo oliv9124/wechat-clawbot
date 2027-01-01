@@ -30,7 +30,9 @@ import {
   MAX_RULES_FILES,
   RULE_MAX_CHARS,
   TOTAL_RULES_MAX_CHARS,
+  ensureRuleTriggerFrontmatter,
   getBeijingDateStr,
+  stripRuleFrontmatter,
 } from './routine/memory_loader.js';
 import {
   ALLOWED_RULE_FILE_RE,
@@ -181,8 +183,17 @@ export function checkRuleAndTopicChanges({
       continue;
     }
 
-    const normalizedContent = rawContent.endsWith('\n') ? rawContent : `${rawContent}\n`;
-    const ruleChars = charCount(normalizedContent);
+    const ruleBody = stripRuleFrontmatter(rawContent).trim();
+    if (!ruleBody) {
+      rejectedRules.push({
+        file: pathRes.fileName,
+        reason: 'rule body after YAML frontmatter must be non-empty',
+        rule: item,
+      });
+      continue;
+    }
+    const normalizedContent = ensureRuleTriggerFrontmatter(rawContent);
+    const ruleChars = charCount(ruleBody);
     if (ruleChars > RULE_MAX_CHARS) {
       rejectedRules.push({
         file: pathRes.fileName,
@@ -205,7 +216,7 @@ export function checkRuleAndTopicChanges({
     let prospectiveTotalChars = 0;
     for (const [k, v] of effectiveRules.entries()) {
       if (k === pathRes.fileName) continue;
-      prospectiveTotalChars += charCount(v);
+      prospectiveTotalChars += charCount(stripRuleFrontmatter(v).trim());
     }
     prospectiveTotalChars += ruleChars;
 

@@ -1,9 +1,28 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 export const QUOTE_CACHE_MAX_ENTRIES = 300;
 export const QUOTE_CACHE_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 const QUOTE_TEXT_MAX_CHARS = 4000;
+
+const ALLOWED_BOT_MEDIA_PREFIXES = Object.freeze([
+  'data/downloads/',
+  'downloads/',
+  'data/images/',
+  'data/videos/',
+  'data/docs/',
+  'data/outbox/',
+  'data/cap/',
+  'data/gpt-images/',
+  'data/voices/',
+  'data/morning_card/',
+  'data/clipper/cloud_cuts/',
+  'tmp/',
+]);
+
+const SAFE_TMP_MEDIA_EXT_RE = /\.(?:png|jpe?g|webp|gif|mp4|mov|m4v|mp3|m4a|wav|silk|pdf|docx?|xlsx?|pptx?|csv|txt|md|html?|zip)$/i;
+const SENSITIVE_FILENAME_RE = /(?:cookie|secret|token|passwd|password|credential|auth\.json|^config\.json$)/i;
 
 /**
  * Quote 16+ digit integer IDs in raw iLink JSON before JSON.parse so 64-bit WeChat
@@ -99,23 +118,63 @@ function pruneQuoteCache(cache, nowMs = Date.now(), { maxEntries = QUOTE_CACHE_M
   return cache;
 }
 
-export function isSafeQuotedMediaPath(candidatePath, botDir) {
+/**
+ * Strict media-directory allowlist for quoted historical files:
+ * - Inside botDir: must reside under ALLOWED_BOT_MEDIA_PREFIXES, contain no hidden dot-segments,
+ *   and not match sensitive credential filenames.
+ * - In system /tmp (os.tmpdir()): must be a regular file owned by current process UID with a safe media/doc extension.
+ */
+export function isSafeQuotedMediaPath(candidatePath, botDir = process.cwd()) {
   if (typeof candidatePath !== 'string' || !candidatePath.trim()) return false;
   try {
-    const realBot = fs.realpathSync(path.resolve(botDir));
     const realFile = fs.realpathSync(path.resolve(candidatePath));
-    if (!fs.statSync(realFile).isFile()) return false;
-    if (realFile !== realBot && !realFile.startsWith(realBot + path.sep)) return false;
-    const rel = path.relative(realBot, realFile).split(path.sep).join('/');
+    const st = fs.statSync(realFile);
+    if (!st.isFile()) return false;
+
+    const baseName = path.basename(realFile);
+    if (baseName.startsWith('.') || SENSITIVE_FILENAME_RE.test(baseName)) {
+      return false;
+    }
+
+    let realBot = path.resolve(botDir);
+    try {
+      realBot = fs.realpathSync(realBot);
+    } catch {}
+
+    if (realFile.startsWith(realBot + path.sep)) {
+      const rel = path.relative(realBot, realFile).split(path.sep).join('/');
+      if (rel.split('/').some((seg) => seg.startsWith('.'))) return false;
+      return ALLOWED_BOT_MEDIA_PREFIXES.some((prefix) => rel.startsWith(prefix));
+    }
+
+    // Sibling bot directories under the same bots/ parent are strictly forbidden
+    const botsParent = path.dirname(realBot);
+    let realTmp = '/tmp';
+    try {
+      realTmp = fs.realpathSync(os.tmpdir());
+    } catch {}
     if (
-      rel === 'config.json'
-      || rel.startsWith('data/secrets/')
-      || rel.startsWith('data/state/')
-      || rel.startsWith('.agents/')
+      botsParent !== '/' &&
+      botsParent !== path.parse(botsParent).root &&
+      botsParent !== realTmp &&
+      realFile.startsWith(botsParent + path.sep)
     ) {
       return false;
     }
-    return true;
+
+    // Allow bot-generated temporary media deliverables in /tmp owned by the same UID
+    const tmpRoots = new Set(['/tmp', realTmp]);
+    const inTmp = [...tmpRoots].some((tr) => tr && realFile.startsWith(tr + path.sep));
+    if (
+      inTmp &&
+      !/\/bots\/[^/]+\//.test(realFile) &&
+      typeof process.getuid === 'function' &&
+      st.uid === process.getuid()
+    ) {
+      return SAFE_TMP_MEDIA_EXT_RE.test(baseName);
+    }
+
+    return false;
   } catch {
     return false;
   }
@@ -212,23 +271,38 @@ export function recordQuoteEntry(botDir, rawItem, opts = {}) {
   return recordQuoteEntries(botDir, [rawItem], opts);
 }
 
+function isImpreciseNumericId(rawVal) {
+  return typeof rawVal === 'number' && Number.isFinite(rawVal) && !Number.isSafeInteger(rawVal);
+}
+
 function lookupEntryInStore(store, rawTargetIds, rawSvrIds) {
   if (!store || typeof store !== 'object') return null;
   const byId = store.by_id || {};
   const bySvr = store.by_svr || {};
 
   for (const rawId of rawTargetIds) {
-    for (const cand of normalizeIdCandidates(rawId)) {
-      if (byId[cand]) return byId[cand];
-      const mapped = bySvr[`approx:${cand}`];
+    const exact = String(rawId ?? '').trim();
+    if (!exact) continue;
+    if (byId[exact]) return byId[exact];
+    // Only fall back to IEEE-754 approx bucket when the caller passed an already-rounded JS float number.
+    // Exact 64-bit string IDs must NEVER collide with distinct sibling IDs in the same 1024-ID float bucket.
+    if (isImpreciseNumericId(rawId)) {
+      const mapped = bySvr[`approx:${exact}`];
       if (mapped && byId[mapped]) return byId[mapped];
     }
   }
+
   for (const rawSvr of rawSvrIds) {
-    for (const cand of normalizeIdCandidates(rawSvr)) {
-      const mapped = bySvr[cand] || byId[`svr:${cand}`]?.id;
-      if (mapped && byId[mapped]) return byId[mapped];
-      if (byId[`svr:${cand}`]) return byId[`svr:${cand}`];
+    const exact = String(rawSvr ?? '').trim();
+    if (!exact) continue;
+    const directMapped = bySvr[exact] || byId[`svr:${exact}`]?.id;
+    if (directMapped && byId[directMapped]) return byId[directMapped];
+    if (byId[`svr:${exact}`]) return byId[`svr:${exact}`];
+    if (isImpreciseNumericId(rawSvr)) {
+      for (const cand of normalizeIdCandidates(rawSvr)) {
+        const mapped = bySvr[cand] || byId[`svr:${cand}`]?.id;
+        if (mapped && byId[mapped]) return byId[mapped];
+      }
     }
   }
   return null;
@@ -278,6 +352,9 @@ export async function resolveQuotedMessage(refMsg, {
     || lookupEntryInStore(diskCache, rawTargetIds, rawSvrIds);
 
   let { images, files, voices } = filterLiveMediaEntry(entry, resolvedBotDir);
+  const inlineVoiceText = (msgItem.type === 3 && msgItem.voice_item?.text)
+    ? String(msgItem.voice_item.text).trim()
+    : '';
 
   // On-the-fly fallback: if cache missed (or file was cleaned up) and ref_msg.message_item carries encrypted CDN media
   const hasLiveMedia = images.length > 0 || files.length > 0 || voices.length > 0;
@@ -287,9 +364,8 @@ export async function resolveQuotedMessage(refMsg, {
       if (imgPath && isSafeQuotedMediaPath(imgPath, resolvedBotDir)) images = [path.resolve(imgPath)];
     } else if (msgItem.type === 3 && msgItem.voice_item) {
       const voicePath = await downloadMedia(msgItem.voice_item, '.silk');
-      const asrText = msgItem.voice_item.text ? String(msgItem.voice_item.text).trim() : '';
       if (voicePath && isSafeQuotedMediaPath(voicePath, resolvedBotDir)) {
-        voices = [{ path: path.resolve(voicePath), ...(asrText ? { text: asrText } : {}) }];
+        voices = [{ path: path.resolve(voicePath), ...(inlineVoiceText ? { text: inlineVoiceText } : {}) }];
       }
     } else if (msgItem.type === 4 && msgItem.file_item) {
       const fileName = msgItem.file_item.file_name || 'document.bin';
@@ -310,7 +386,7 @@ export async function resolveQuotedMessage(refMsg, {
         messageId: rawTargetIds[0] || null,
         svrId: rawSvrIds[0] || null,
         from: entry?.from || 'user',
-        text: entry?.text || String(refMsg.title || '').trim(),
+        text: entry?.text || inlineVoiceText || String(refMsg.title || '').trim(),
         images,
         files,
         voices,
@@ -323,7 +399,7 @@ export async function resolveQuotedMessage(refMsg, {
     ? String(msgItem.text_item.text).trim()
     : '';
   const cachedText = String(entry?.text || '').trim();
-  const quotedText = cachedText || inlineItemText || refTitle;
+  const quotedText = cachedText || inlineItemText || inlineVoiceText || refTitle;
 
   const partial = (refMsg.partial_text && typeof refMsg.partial_text === 'object')
     ? refMsg.partial_text

@@ -21,7 +21,7 @@ const ALLOWED_DELIVERY_VIDEOS = /\.(mp4|mov|m4v)$/i;
 const IMAGE_RE = /\.(png|jpe?g|webp|gif)$/i;
 const INTERNAL_DIRS = ['data/memory', 'data/memory-history', 'data/state', 'data/history', 'data/requests', '.agents'];
 const MENTION_RE = /([^\s/\\`'"<>()（）【】「」《》：:，,；;]+\.(?:png|jpe?g|webp|gif|pdf|docx?|xlsx?|pptx?|csv|txt|zip|mp3|m4a|wav|mp4|mov|m4v))/gi;
-const MENTION_SKIP_DIRS = new Set(['.venv', 'node_modules', '.git', '.agents', 'state', 'history', 'downloads', 'memory', 'inbox', 'alerts', 'reply-tags']);
+const MENTION_SKIP_DIRS = new Set(['.venv', 'node_modules', '.git', '.agents', 'state', 'history', 'downloads', 'memory', 'inbox', 'alerts', 'reply-tags', 'clipper', 'cloud_cuts', 'tmp', 'temp', 'cache']);
 const SENT_MEDIA_TTL_MS = 3600_000;
 const RESEND_REQUEST = /再发|重发|重新发|没收到|收不到|发不出|打不开|看不了/;
 
@@ -195,74 +195,87 @@ export function isPathAllowedForThisBot(p, botRoot = process.cwd()) {
   return false;
 }
 
+const INLINE_MEDIA_EXT_END_RE = /\.(?:tar\.gz|jpg|jpeg|png|gif|webp|pdf|docx|doc|xlsx|xls|pptx|ppt|csv|txt|zip|md|html|htm|mp4|mov|m4v|mp3|m4a|wav)/gi;
+
+function resolveExistingCandidatePath(rawCandidate) {
+  let cand = String(rawCandidate || '').trim();
+  if (!cand) return '';
+  if (fs.existsSync(cand)) return cand;
+  for (let i = 0; i < 6 && cand; i += 1) {
+    const next = cand.replace(/['"`,;。，；！!？?\]>）)】」』]+$/, '');
+    if (next !== cand) {
+      cand = next;
+      if (fs.existsSync(cand)) return cand;
+      continue;
+    }
+    if (cand.endsWith(')')) {
+      const opens = (cand.match(/\(/g) || []).length;
+      const closes = (cand.match(/\)/g) || []).length;
+      if (closes > opens) {
+        cand = cand.slice(0, -1);
+        if (fs.existsSync(cand)) return cand;
+        continue;
+      }
+    }
+    break;
+  }
+  // Handle inline Chinese/Markdown prose pasted directly after extension without whitespace (e.g. "（file:///.../a.mp4）请查收")
+  const endOffsets = [];
+  for (const m of cand.matchAll(INLINE_MEDIA_EXT_END_RE)) {
+    endOffsets.push(m.index + m[0].length);
+  }
+  for (let i = endOffsets.length - 1; i >= 0; i -= 1) {
+    const prefix = cand.slice(0, endOffsets[i]);
+    if (prefix && fs.existsSync(prefix)) return prefix;
+  }
+  return cand;
+}
+
 export function extractMediaPaths(text, botRoot = process.cwd()) {
-  const isIncomingWechatMedia = (filepath) => /\/downloads\/wechat\//i.test(filepath);
+  const isIncomingWechatMedia = (filepath) => /\/downloads\/wechat\//i.test(filepath.split(path.sep).join('/'));
+  const isExplicitOnlyVideoDir = (filepath) =>
+    /(?:^|\/)data\/(?:downloads\/(?:douyin|bilibili|xiaohongshu)|clipper)\//i.test(filepath.split(path.sep).join('/'))
+    || /(?:^|\/)downloads\/(?:douyin|bilibili|xiaohongshu)\//i.test(filepath.split(path.sep).join('/'));
+
   if (!text) return { images: [], files: [], videos: [] };
   const images = new Set();
   const files = new Set();
   const videos = new Set();
 
-  const classify = (p) => {
+  const classify = (rawPath, { explicitFileUri = false } = {}) => {
+    const p = resolveExistingCandidatePath(rawPath);
+    if (!p) return;
     if (!isPathAllowedForThisBot(p, botRoot) || isIncomingWechatMedia(p) || isInternalPath(p, botRoot)) return;
-    if (fs.existsSync(p) && fs.statSync(p).isFile()) {
+    if (!explicitFileUri && ALLOWED_DELIVERY_VIDEOS.test(p) && isExplicitOnlyVideoDir(p)) return;
+    try {
       const stats = fs.statSync(p);
-      const isRecent = (Date.now() - stats.mtimeMs) < 600000;
-      if (isRecent) {
-        if (/\.(jpg|jpeg|png|gif|webp)$/i.test(p)) {
-          images.add(p);
-        } else if (ALLOWED_DELIVERY_VIDEOS.test(p)) {
-          videos.add(p);
-        } else if (isDeliverableFile(p)) {
-          files.add(p);
-        }
+      if (!stats.isFile()) return;
+      const isRecent = explicitFileUri || (Date.now() - stats.mtimeMs) < 600000;
+      if (!isRecent) return;
+      if (/\.(jpg|jpeg|png|gif|webp)$/i.test(p)) {
+        images.add(p);
+      } else if (ALLOWED_DELIVERY_VIDEOS.test(p)) {
+        videos.add(p);
+      } else if (isDeliverableFile(p)) {
+        files.add(p);
       }
-    }
+    } catch {}
   };
 
-  const fileUrlRegex = /file:\/\/(\/[^\s\)\"\'\<\>]+)/gi;
-  for (const m of text.matchAll(fileUrlRegex)) classify(m[1]);
+  for (const m of text.matchAll(/^[ \t]*file:\/\/(\/[^\r\n]+?)[ \t]*$/gim)) {
+    classify(m[1], { explicitFileUri: true });
+  }
+
+  const fileUrlRegex = /file:\/\/(\/[^\s"<>\r\n]+)/gi;
+  for (const m of text.matchAll(fileUrlRegex)) {
+    classify(m[1], { explicitFileUri: true });
+  }
 
   const absPathRegex = /(\/(?:srv|root|tmp)[^\s\)\"\'\<\>]+?\.(?:jpg|jpeg|png|gif|webp|pdf|docx|doc|xlsx|xls|pptx|ppt|csv|txt|zip|tar\.gz|md|html|htm|mp4|mov|m4v|mp3|m4a|wav))/gi;
-  for (const m of text.matchAll(absPathRegex)) classify(m[1]);
+  for (const m of text.matchAll(absPathRegex)) classify(m[1], { explicitFileUri: false });
 
   const quotedPathRegex = /[`"'](\/(?:srv|root|tmp)[^`"'\r\n]+?\.(?:jpg|jpeg|png|gif|webp|pdf|docx|doc|xlsx|xls|pptx|ppt|csv|txt|zip|tar\.gz|md|html|htm|mp4|mov|m4v|mp3|m4a|wav))[`"']/gi;
-  for (const m of text.matchAll(quotedPathRegex)) classify(m[1].trim());
-
-  if (videos.size === 0 && /视频|下载|原画|卡片|抖音|B站|小红书|mp4/i.test(text)) {
-    const downloadDirs = [
-      path.join(botRoot, 'data', 'downloads'),
-      path.join(botRoot, 'downloads'),
-    ];
-    for (const baseD of downloadDirs) {
-      if (fs.existsSync(baseD)) {
-        try {
-          const subdirs = ['', 'douyin', 'bilibili', 'xiaohongshu'];
-          let latestVideo = null;
-          let latestMtime = 0;
-          for (const sub of subdirs) {
-            const d = path.join(baseD, sub);
-            if (!fs.existsSync(d) || !fs.statSync(d).isDirectory()) continue;
-            const entries = fs.readdirSync(d);
-            for (const f of entries) {
-              if (ALLOWED_DELIVERY_VIDEOS.test(f)) {
-                const fullP = path.join(d, f);
-                const st = fs.statSync(fullP);
-                if ((Date.now() - st.mtimeMs) < 180000 && st.mtimeMs > latestMtime) {
-                  latestMtime = st.mtimeMs;
-                  latestVideo = fullP;
-                }
-              }
-            }
-          }
-          if (latestVideo) {
-            console.log(`[自动兜底捕获到新鲜下载的视频]: ${describePath(latestVideo)}`);
-            videos.add(latestVideo);
-            break;
-          }
-        } catch {}
-      }
-    }
-  }
+  for (const m of text.matchAll(quotedPathRegex)) classify(m[1].trim(), { explicitFileUri: false });
 
   return {
     images: Array.from(images),
@@ -327,6 +340,7 @@ export function attachTurnMedia(reply, sinceMs, drawnImages = [], botRoot = proc
   }
   if (names.size) {
     for (const p of findTurnFilesByName(names, sinceMs, botRoot)) {
+      if (ALLOWED_DELIVERY_VIDEOS.test(p)) continue;
       if (!haveAll.has(p)) add.push(p);
     }
   }
@@ -468,7 +482,7 @@ export function createDeliverer({ botRoot = process.cwd(), pushRateLimiter = new
     }
 
     try {
-      await sendWechatReply(toUserId, contextToken, plainReply, config);
+      await sendWechatReply(toUserId, contextToken, plainReply, config, { botDir: botRoot });
       console.log(`[已成功将${isAsyncCallback ? '异步' : '同步'}文本发送至微信]`);
       appendLog(`AI回复(${isAsyncCallback ? '后台回调' : '实时'}): ${plainReply}`);
     } catch (replyErr) {
@@ -483,7 +497,7 @@ export function createDeliverer({ botRoot = process.cwd(), pushRateLimiter = new
       try {
         if (isAsyncCallback) await pushRateLimiter.acquirePermission();
         console.log(`[正在上传并发送图片至微信]: ${describePath(latestImg)}`);
-        await uploadAndSendWechatImage(toUserId, contextToken, latestImg, config);
+        await uploadAndSendWechatImage(toUserId, contextToken, latestImg, config, { botDir: botRoot });
         markMediaSent(latestImg, botRoot);
         console.log(`[已成功将图片卡片发送至微信]: ${describePath(latestImg)}`);
       } catch (imgErr) {
@@ -496,14 +510,14 @@ export function createDeliverer({ botRoot = process.cwd(), pushRateLimiter = new
       try {
         if (isAsyncCallback) await pushRateLimiter.acquirePermission();
         console.log(`[正在上传并发送原生视频卡片至微信]: ${describePath(latestVideo)}`);
-        const sent = await uploadAndSendWechatVideo(toUserId, contextToken, latestVideo, config);
+        const sent = await uploadAndSendWechatVideo(toUserId, contextToken, latestVideo, config, { botDir: botRoot });
         markMediaSent(latestVideo, botRoot);
         if (sent?.fallback) {
           console.log(`[视频卡片没发成，改成文件发了]: ${describePath(latestVideo)}`);
           const note = '（这个视频的播放卡片微信那边没传上去，先按文件发你了，点开一样能看。要卡片的话，过一会儿跟我说"再发一次"。）';
           try {
             if (isAsyncCallback) await pushRateLimiter.acquirePermission();
-            await sendWechatReply(toUserId, contextToken, note, config);
+            await sendWechatReply(toUserId, contextToken, note, config, { botDir: botRoot });
             appendLog(`AI回复(提示): ${note}`);
           } catch (noteErr) {
             console.error('[视频改成文件发的提示没发出去]:', noteErr.message);
@@ -521,7 +535,7 @@ export function createDeliverer({ botRoot = process.cwd(), pushRateLimiter = new
       try {
         if (isAsyncCallback) await pushRateLimiter.acquirePermission();
         console.log(`[正在上传并发送文件至微信]: ${describePath(latestFile)}`);
-        await uploadAndSendWechatFile(toUserId, contextToken, latestFile, config);
+        await uploadAndSendWechatFile(toUserId, contextToken, latestFile, config, { botDir: botRoot });
         markMediaSent(latestFile, botRoot);
         console.log(`[已成功将文件发送至微信]: ${describePath(latestFile)}`);
       } catch (fileErr) {
